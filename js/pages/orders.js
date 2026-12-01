@@ -3,6 +3,9 @@ import { h, money, qty, fmtDate, fmtDT, badge, table, tabs, modal, field, select
 import { onChange } from '../lib/realtime.js';
 import { showReceipt } from '../lib/docs.js';
 
+// placed on the public website without logging in (no staff or customer user behind the order)
+const isGuest = o => o.channel === 'ONLINE_PICKUP' && !o.created_by;
+
 export default async function orders(root, ctx) {
   const [items, locs, customers] = await Promise.all([getItems(), getLocations(), q(sb.from('customers').select('id, name, customer_type').order('name'))]);
   let view = ['open', 'back', 'all', 'ar'].includes(ctx.params.get('tab')) ? ctx.params.get('tab') : 'open';
@@ -52,14 +55,14 @@ export default async function orders(root, ctx) {
         ], rows, { empty: 'No backorders — every open line can ship from stock. 🎉' }));
       return;
     }
-    let qb = sb.from('sales_orders').select('id, so_no, channel, status, order_date, requested_date, location_code, created_at, customers(name, customer_type), so_lines(qty_ordered, qty_fulfilled, unit_price, discount_pct)');
+    let qb = sb.from('sales_orders').select('id, so_no, channel, status, order_date, requested_date, location_code, created_at, created_by, customers(name, customer_type, user_id), so_lines(qty_ordered, qty_fulfilled, unit_price, discount_pct)');
     qb = view === 'open' ? qb.in('status', ['ORDER_PLACED', 'PARTIALLY_FULFILLED']).order('requested_date') : qb.order('id', { ascending: false }).limit(250);
     const rows = await q(qb);
     const value = r => r.so_lines.reduce((s, l) => s + l.qty_ordered * l.unit_price * (1 - l.discount_pct / 100), 0);
     const cols = [
       { key: 'so_no', label: 'Order', fmt: r => h('b', {}, r.so_no) },
       { key: 'channel', label: 'Channel', fmt: r => badge(r.channel === 'ONLINE_PICKUP' ? 'tan' : 'x', r.channel === 'ONLINE_PICKUP' ? 'Website pickup' : r.channel === 'WHOLESALE' ? 'Wholesale' : 'Phone') },
-      { key: 'customer', label: 'Customer', fmt: r => r.customers?.name },
+      { key: 'customer', label: 'Customer', fmt: r => isGuest(r) ? h('span', {}, r.customers?.name, ' ', badge('tan', 'Guest')) : r.customers?.name },
       { key: 'location_code', label: 'Location', fmt: r => locName(r.location_code) },
       { key: 'order_date', label: 'Ordered', fmt: r => fmtDate(r.order_date) },
       { key: 'requested_date', label: 'Requested / pickup', fmt: r => h('span', { style: { color: r.requested_date < isoDate() && view === 'open' ? 'var(--red)' : '' } }, fmtDate(r.requested_date)) },
@@ -77,7 +80,7 @@ export default async function orders(root, ctx) {
   }
 
   async function openOrder(id) {
-    const so = await q(sb.from('sales_orders').select('*, customers(name, customer_type, email, phone, terms_days), so_lines(*, items(sku, name))').eq('id', id).single());
+    const so = await q(sb.from('sales_orders').select('*, customers(name, customer_type, email, phone, terms_days, user_id), so_lines(*, items(sku, name))').eq('id', id).single());
     const terms = so.customers.terms_days || (await getSettings()).wholesale_terms_days;
     const bal = await q(sb.from('inventory_balances').select('item_id, location_code, qty').in('item_id', so.so_lines.map(l => l.item_id)));
     const at = (iid, loc) => Number(bal.find(b => b.item_id === iid && b.location_code === loc)?.qty || 0);
@@ -89,6 +92,9 @@ export default async function orders(root, ctx) {
     const bodyEl = h('div', {},
       h('div', { class: 'row' }, badge(so.status), h('span', {}, `${so.customers.name} · ${so.channel.replace('_', ' ')} · ${locName(so.location_code)}`),
         h('span', { class: 'sp' }), h('span', { class: 'muted' }, `Ordered ${fmtDate(so.order_date)} · requested ${fmtDate(so.requested_date)}`)),
+      so.customers.email || so.customers.phone ? h('p', { class: 'contact' }, isGuest(so) ? badge('tan', 'Guest checkout') : null, ' Contact: ',
+        so.customers.email ? h('a', { href: 'mailto:' + so.customers.email }, so.customers.email) : null, so.customers.email && so.customers.phone ? ' · ' : '',
+        so.customers.phone ? h('a', { href: 'tel:' + so.customers.phone.replace(/[^0-9+]/g, '') }, so.customers.phone) : null) : null,
       so.notes ? h('p', { class: 'muted' }, so.notes) : null,
       table([
         { key: 'sku', label: 'Item', fmt: l => `${l.items.sku} · ${l.items.name}` },

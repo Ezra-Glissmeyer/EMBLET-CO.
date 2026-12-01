@@ -22,14 +22,18 @@ export const ROUTES = [
   { path: 'financials', title: 'Financials', ic: '$', roles: ['manager'], mod: './pages/financials.js' },
   { path: 'reports', title: 'Reports', ic: '📈', roles: ['manager'], mod: './pages/reports.js' },
   { grp: 'Shop' },
-  { path: 'shop', title: 'Shop Emblet', ic: '🌲', roles: ['customer'], mod: './pages/shop.js' },
+  { path: 'shop', title: 'Shop Emblet', ic: '🌲', roles: ['customer', 'public'], mod: './pages/shop.js' },
   { path: 'myorders', title: 'My Orders', ic: '📦', roles: ['customer'], mod: './pages/myorders.js' },
+  { path: 'track', title: 'Track an Order', ic: '⌕', roles: ['customer', 'public'], mod: './pages/track.js' },
+  { path: 'visit', title: 'Visit Us', ic: '⌂', roles: ['customer', 'public'], mod: './pages/visit.js' },
   { grp: 'System' },
   { path: 'settings', title: 'Settings', ic: '⚙', roles: ['manager'], mod: './pages/settings.js' },
   { path: 'about', title: 'About this System', ic: 'ⓘ', roles: [...STAFF, 'customer'], mod: './pages/about.js' },
 ];
-export const HOME = { admin: 'dashboard', manager: 'dashboard', cashier: 'pos', production: 'production', customer: 'shop' };
-export const can = (r, role) => !!r && (role === 'admin' ? r.roles.some(x => x !== 'customer') : r.roles.includes(role));
+// 'public' = anyone, signed in or not (the public storefront). Signed-out visitors have the role 'public'.
+export const HOME = { admin: 'dashboard', manager: 'dashboard', cashier: 'pos', production: 'production', customer: 'shop', public: 'shop' };
+export const can = (r, role) => !!r && (role === 'admin' ? r.roles.some(x => x !== 'customer' && x !== 'public') : r.roles.includes(role));
+export const PUBLIC_PATHS = new Set(ROUTES.filter(r => r.roles?.includes('public')).map(r => r.path));
 
 let currentRole = null;
 export function setRole(role) { currentRole = role; }

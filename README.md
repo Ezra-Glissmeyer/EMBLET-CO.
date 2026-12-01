@@ -14,8 +14,9 @@ A working mini-ERP for **Emblet Co.**, a fictional Utah company that hand-pours 
    2. `sql/02_functions.sql`: transaction RPCs, reports, ROP/EOQ, MRP, forecast
    3. `sql/03_rls.sql`: Row Level Security, grants, signup trigger, Realtime publication
    4. `sql/04_seed.sql`: demo users, master data and a **14-month simulated history** (takes ~30–90 s)
+   5. `sql/05_public_storefront.sql`: the **public storefront** functions (browse, guest checkout, order tracking without logging in). It's re-runnable, changes no data, and can be run on its own. **Always run it after `03_rls.sql`**: 03 removes anonymous access from every function, so re-run 05 whenever you re-run 03.
 
-   The seed is **re-runnable**: run `04_seed.sql` again at any time (e.g. the morning of the demo) to reset all data. All dates are relative to *today*, so the data never goes stale. To rebuild from scratch, run all four again in order.
+   The seed is **re-runnable**: run `04_seed.sql` again at any time (e.g. the morning of the demo) to reset all data. All dates are relative to *today*, so the data never goes stale. To rebuild from scratch, run all five again in order.
 3. **Configure the front end.** In *Supabase → Project Settings → API*, copy the **Project URL** and the **anon public** key into `config.js`:
    ```js
    export const SUPABASE_URL = 'https://abcdefgh.supabase.co';
@@ -25,13 +26,25 @@ A working mini-ERP for **Emblet Co.**, a fictional Utah company that hand-pours 
 4. **Publish to GitHub Pages.** Push this folder to a public GitHub repo, then go to *Settings → Pages → Build and deployment → Deploy from a branch → `main` / `(root)`*. After a minute the site is live at `https://<user>.github.io/<repo>/`.
 5. (Optional) In *Supabase → Authentication → URL Configuration*, set the Site URL to your GitHub Pages URL.
 
+### The public storefront (no login needed)
+
+Opening the site (`https://<user>.github.io/<repo>/`, or `#/shop`) shows the Emblet Co. storefront right away, with no login screen:
+
+- **Shop** and **Gift Sets:** filter by category and scent family. Live availability is shown at Storefront – Provo and Warehouse – Springville, and the page refreshes every 30 seconds and whenever the tab regains focus.
+- **Guest checkout for in-store pickup:** name, email, phone, location, date and notes. The visitor gets a confirmation page with the order number. Guest orders are always priced retail and appear instantly in staff's *Sales Orders → pickup queue* and on the Dashboard, tagged **Guest**, with the email and phone shown on the order.
+- **Track an Order** (`#/track`): order number + email shows that one order's status and lines.
+- **Visit Us** (`#/visit`): locations, hours (edit them in `js/public/site.js`) and the return policy.
+- **Sign in / Staff login** (`#/login`): customers get My Orders and wholesale pricing; staff land on their home page. Opening a staff page while signed out asks you to sign in, then takes you to that page.
+
+Signed-out visitors use the anonymous key, which can call only four functions from `05_public_storefront.sql` and can't read any table or view directly. Customer login still works exactly as before.
+
 ### Keeping the database live and up to date (automatic)
 
 Two things keep the live Supabase project current without anyone re-running SQL by hand:
 
 1. **Code → database (GitHub Actions, `.github/workflows/database.yml`).** One-time setup: in *Supabase → Connect*, copy the **Session pooler** connection string, fill in your database password, and save it in *GitHub → Settings → Secrets and variables → Actions → New repository secret* as `SUPABASE_DB_URL`. Never commit it or paste it in chat.
-   - Every push to `main` that changes `sql/02_functions.sql` or `sql/03_rls.sql` re-runs them automatically. That updates functions, reports and security and **keeps all data**.
-   - **Reset demo data:** *Actions → Database → Run workflow*, choose `reset`, and type `RESET`. This runs 01 → 04 and **wipes** everything, including test sales, then rebuilds the demo story for today. Use it the night before a demo, or after changing `01`/`04`.
+   - Every push to `main` that changes `sql/02_functions.sql`, `sql/03_rls.sql` or `sql/05_public_storefront.sql` re-runs 02 → 03 → 05 automatically. That updates functions, reports, security and the public storefront and **keeps all data**.
+   - **Reset demo data:** *Actions → Database → Run workflow*, choose `reset`, and type `RESET`. This runs 01 → 05 and **wipes** everything, including test sales, then rebuilds the demo story for today. Use it the night before a demo, or after changing `01`/`04`.
 2. **Data that never goes stale (nightly simulated business day).** `04_seed.sql` schedules a `pg_cron` job (`emblet-nightly-day`). After midnight Utah time it adds one realistic day of storefront sales, supplier deliveries, production runs, returns, wholesale orders and payments. It uses the same functions the app uses, so the ledger and GL stay consistent. Orders the team creates in the app join in on their dates: POs arrive, sales orders ship, production orders get issued and completed. Missed nights are caught up, up to 14 days.
    - *Settings → Live business simulation* shows the last day processed. It has an on/off switch (turn it **off** the week of a demo to freeze the story) and a **Catch up now** button.
    - If Settings says the job is *not scheduled*, enable **pg_cron** in *Supabase → Database → Extensions*, then reset (or re-run `04_seed.sql`).
@@ -49,6 +62,8 @@ Two things keep the live Supabase project current without anyone re-running SQL 
 | Customer (Hannah Whitaker) | `customer@emblet.test` | `EmbletCustomer!1` | Shop |
 | Customer (Mia Fonoti) | `mia@emblet.test` | `EmbletCustomer!1` | Shop |
 | Wholesale customer (Main Street Mercantile) | `parkcity@emblet.test` | `EmbletWholesale!1` | Shop (orders are priced at wholesale) |
+
+Sign in at `#/login`: use the **Sign in** button in the shop header or the **Staff login** link in its footer. Guests don't need an account.
 
 Each navigation menu shows only that role's pages, and the **database** enforces the same rules through RLS and role checks in every RPC. Hidden buttons are not the only protection.
 
@@ -123,7 +138,8 @@ css/styles.css        brand styles (sage #9CAF88, tan #C8A27A, cream #F5EBDD)
 assets/logo-mark.svg  logo
 js/app.js             auth, role-based navigation, router, realtime status
 js/lib/               db client, UI kit, scanner, realtime bus, printable docs, product mock-ups
-js/pages/             one module per screen
-sql/01..04            database (run in order)
+js/pages/             one module per screen (shop, track and visit are also public)
+js/public/site.js     public storefront layout (header, nav, footer, store hours)
+sql/01..05            database (run in order; 05 = public storefront)
 .github/workflows/    database.yml: applies SQL to Supabase on push, plus the manual reset
 ```

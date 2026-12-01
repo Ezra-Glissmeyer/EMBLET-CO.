@@ -3,14 +3,15 @@ import { sb, q, configured, getItems, getLocations, invalidateItems, invalidateS
 import { h, toast, showError, setLocNames } from './lib/ui.js';
 import { startRealtime, stopRealtime, onChange } from './lib/realtime.js';
 
-import { ROUTES, HOME, can, setRole } from './lib/nav.js';
+import { ROUTES, HOME, can, setRole, PUBLIC_PATHS } from './lib/nav.js';
+import { publicShell, storeInfo } from './public/site.js';
 export { ROUTES };
 
 const state = { session: null, profile: null, cleanup: null, shell: null };
 const app = document.getElementById('app');
 
 // ---------------------------------------------------------------- login
-function loginView() {
+function loginView(next) {
   app.className = '';
   const email = h('input', { type: 'email', autocomplete: 'username', required: true, placeholder: 'you@emblet.test' });
   const pw = h('input', { type: 'password', autocomplete: 'current-password', required: true, placeholder: 'Password' });
@@ -23,7 +24,7 @@ function loginView() {
     if (error) msg.textContent = error.message === 'Invalid login credentials' ? 'Email or password is incorrect.' : error.message;
   } },
     h('h2', {}, 'Welcome back'),
-    h('p', { class: 'muted' }, 'Sign in to the Emblet Co. operations system or the customer shop.'),
+    h('p', { class: 'muted' }, next ? 'Please sign in to open that page.' : 'Staff sign in to the operations system; customers sign in to see My Orders. No account? You can shop and check out as a guest.'),
     !configured ? h('div', { class: 'callout bad' }, 'config.js still has placeholder values. Add your Supabase URL and anon key (see README).') : null,
     h('div', { class: 'field' }, h('label', {}, 'Email'), email),
     h('div', { class: 'field' }, h('label', {}, 'Password'), pw),
@@ -37,7 +38,7 @@ function loginView() {
       h('div', {}, h('h1', {}, 'Hand-poured in the shadow of Timp.'),
         h('p', {}, 'Candles and melt-and-pour soap made in Orem, stocked in Springville, sold in Provo. One system for the whole trail: point of sale, inventory, production, purchasing, MRP and the books.')),
       h('div', { html: `<svg class="peaks" viewBox="0 0 600 160" preserveAspectRatio="none"><path d="M0 160 L0 110 L80 60 L130 95 L210 30 L290 100 L350 70 L430 120 L520 50 L600 100 L600 160 Z" fill="#9CAF88" opacity=".45"/><path d="M0 160 L0 130 L120 95 L220 125 L330 90 L450 130 L600 110 L600 160 Z" fill="#F5EBDD" opacity=".18"/></svg>` })),
-    h('div', { class: 'login-form' }, form)));
+    h('div', { class: 'login-form' }, h('div', {}, h('a', { href: '#/shop', class: 'back-link' }, '← Back to the shop'), form))));
   setTimeout(() => email.focus(), 50);
 }
 
@@ -100,25 +101,71 @@ async function refreshPills() {
 
 // ---------------------------------------------------------------- router
 let routeSeq = 0;   // every navigation gets a ticket; a page that finishes loading after you've moved on is thrown away
+const parseHash = () => { const [path, qs] = location.hash.replace(/^#\/?/, '').split('?'); return [path || '', new URLSearchParams(qs || '')]; };
+
 async function route() {
-  if (!state.profile) return;
-  if (!location.hash.replace(/^#\/?/, '')) history.replaceState(null, '', '#/' + HOME[state.profile.role]);   // land on this role's home page
-  const [path, qs] = location.hash.replace(/^#\/?/, '').split('?');
+  if (!state.profile) return publicRoute();
+  const role = state.profile.role;
+  let [path, params] = parseHash();
+  if (path === 'login') {                           // just signed in: go where they were heading, or their home page
+    const next = params.get('next') || '';
+    const nr = ROUTES.find(x => x.path === next.split('?')[0]);
+    history.replaceState(null, '', '#/' + (nr && can(nr, role) ? next : HOME[role]));
+    [path, params] = parseHash();
+  }
+  if (!path) { history.replaceState(null, '', '#/' + HOME[role]); path = HOME[role]; }   // land on this role's home page
   const r = ROUTES.find(x => x.path === path);
-  if (!r || !can(r, state.profile.role)) { location.hash = '#/' + HOME[state.profile.role]; return; }
-  const ticket = ++routeSeq;
-  // close any dialog left open (e.g. clicking a link inside an item window); Escape runs each dialog's own close/cleanup
-  if (document.querySelector('.modal-bg')) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-  if (state.cleanup) { try { state.cleanup(); } catch { /* ignore */ } state.cleanup = null; }
+  if (!r || !can(r, role)) { location.hash = '#/' + HOME[role]; return; }
   const { nav, title, content } = state.shell;
   nav.querySelectorAll('a').forEach(a => a.classList.toggle('active', a.dataset.path === path));
   title.textContent = r.title;
+  const ctx = { profile: state.profile, role, params, go: p => { location.hash = '#/' + p; } };
+  await mountPage(r, content, ctx);
+}
+
+// Signed-out visitors: the public storefront (shop, track, visit); #/login is the sign-in screen;
+// any other page asks them to sign in first and then returns them to it.
+async function publicRoute() {
+  setRole('public');
+  const [path, params] = parseHash();
+  if (path === 'login') { cleanupPage(); loginView(params.get('next')); return; }
+  if (path && !PUBLIC_PATHS.has(path)) {
+    if (ROUTES.some(x => x.path === path)) location.replace('#/login?next=' + encodeURIComponent(location.hash.replace(/^#\/?/, '')));
+    else location.replace('#/shop');
+    return;
+  }
+  let inf;
+  try { inf = await storeInfo(); setLocNames(inf.locations || []); }
+  catch (e) {
+    app.className = '';
+    app.replaceChildren(h('div', { class: 'boot' }, h('div', { class: 'card', style: { maxWidth: '520px' } },
+      h('h2', {}, 'The public shop is not set up yet'),
+      h('p', {}, 'Run sql/05_public_storefront.sql in the Supabase SQL Editor (after 01–04), then reload. ', e.message || ''),
+      h('a', { class: 'btn', href: '#/login' }, 'Staff login'))));
+    return;
+  }
+  if (state.profile) return;                         // signed in while we were loading
+  const r = ROUTES.find(x => x.path === (path || 'shop'));
+  const shell = publicShell(app, inf);
+  shell.setActive(r.path, params);
+  const ctx = { profile: null, role: 'public', info: inf, params, go: p => { location.hash = '#/' + p; } };
+  await mountPage(r, shell.content, ctx);
+}
+
+function cleanupPage() {
+  if (state.cleanup) { try { state.cleanup(); } catch { /* ignore */ } state.cleanup = null; }
+}
+
+async function mountPage(r, content, ctx) {
+  const ticket = ++routeSeq;
+  // close any dialog left open (e.g. clicking a link inside an item window); Escape runs each dialog's own close/cleanup
+  if (document.querySelector('.modal-bg')) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  cleanupPage();
   document.title = r.title + ' · Emblet Co.';
   content.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), ' Loading ', r.title, '…'));
   try {
     const mod = await import(r.mod);
     if (ticket !== routeSeq) return;
-    const ctx = { profile: state.profile, role: state.profile.role, params: new URLSearchParams(qs || ''), go: p => { location.hash = '#/' + p; } };
     const node = h('div');
     const cleanup = await mod.default(node, ctx);
     if (ticket !== routeSeq) {                       // user navigated away while this page was loading
@@ -140,6 +187,8 @@ window.addEventListener('hashchange', route);
 // Must ALWAYS work. supabase-js keeps the session if the server's /logout call fails (network blip, 5xx),
 // so: end the session locally (no network needed), wipe any stored token, and reload to the login page.
 async function signOut(btn) {
+  // decide where to go first: the auth listener may clear state.profile while we wait below
+  const dest = location.pathname + location.search + (state.profile && state.profile.role !== 'customer' ? '#/login' : '');
   if (btn) { btn.disabled = true; btn.textContent = 'Signing out…'; }
   if (state.cleanup) { try { state.cleanup(); } catch { /* ignore */ } state.cleanup = null; }
   try { stopRealtime(); } catch { /* ignore */ }
@@ -147,7 +196,9 @@ async function signOut(btn) {
   try {
     for (const k of Object.keys(localStorage)) if (k.startsWith('sb-') && k.includes('auth-token')) localStorage.removeItem(k);
   } catch { /* storage blocked: nothing stored either */ }
-  location.replace(location.pathname + location.search);   // fresh page, no #/route, shows the login screen
+  // fresh page (always a real reload): staff go back to the staff login, customers to the public shop
+  history.replaceState(null, '', dest);
+  location.reload();
 }
 
 // ---------------------------------------------------------------- auth bootstrap
@@ -156,8 +207,7 @@ async function onSession(session) {
   if (!session) {
     if (state.cleanup) { try { state.cleanup(); } catch { /* ignore */ } state.cleanup = null; }
     state.profile = null; stopRealtime();
-    history.replaceState(null, '', location.pathname + location.search);   // next person starts on their own home page
-    loginView(); return;
+    publicRoute(); return;
   }
   try {
     const prof = await q(sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle());

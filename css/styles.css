@@ -274,3 +274,58 @@ tfoot td { font-weight: 700; background: var(--paper); border-top: 1px solid var
 }
 .topbar .who { font-size: 13px; color: var(--ink-2); white-space: nowrap; }
 @media (max-width: 820px) { .topbar .who, .topbar .live span { display: none; } }
+
+/* ---------- public storefront (no login) ---------- */
+#app.public { background: var(--paper); }
+.site { min-height: 100vh; display: flex; flex-direction: column; }
+.site-head { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 18px; padding: 12px max(20px, calc((100% - 1200px) / 2)); background: var(--sage-dd); color: var(--cream); }
+.site-brand { display: flex; align-items: center; gap: 10px; color: var(--cream); text-decoration: none; }
+.site-brand b { display: block; font-family: var(--serif); font-size: 1.3rem; line-height: 1.1; }
+.site-brand small { display: block; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #BFCDB4; }
+.site-nav { display: flex; gap: 4px; margin-left: auto; }
+.site-nav a { color: #E9EFE3; text-decoration: none; font-weight: 600; padding: 8px 12px; border-radius: 8px; }
+.site-nav a:hover { background: rgba(255,255,255,.08); }
+.site-nav a.active { background: var(--cream); color: var(--sage-dd); }
+.site-signin { background: var(--tan); border-color: var(--tan); color: var(--sage-dd); }
+.site-menu { display: none; margin-left: auto; background: transparent; color: var(--cream); border-color: rgba(255,255,255,.3); }
+.site-main { flex: 1; width: 100%; max-width: 1200px; margin: 0 auto; padding: 24px 20px 40px; }
+.site-foot { background: var(--sage-dd); color: #DDE5D5; margin-top: 24px; }
+.site-foot-in { max-width: 1200px; margin: 0 auto; padding: 32px 20px 12px; display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 28px; }
+.site-foot h4 { color: var(--cream); font-family: var(--serif); margin: 0 0 8px; font-size: 1.05rem; }
+.site-foot p { margin: 0 0 10px; font-size: 13.5px; }
+.site-foot a { color: var(--tan-l); }
+.site-foot .serif { font-family: var(--serif); color: var(--cream); font-size: 1.2rem; }
+.site-foot .muted-l { color: #AFC0A3; }
+.site-foot-bar { max-width: 1200px; margin: 0 auto; padding: 14px 20px 22px; display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; border-top: 1px solid rgba(255,255,255,.12); }
+.site-foot-bar .staff-link { color: #AFC0A3; }
+.shop-hero.big { padding: 44px 36px; }
+.shop-hero.big h1 { font-size: 2.6rem; max-width: 18ch; }
+.shop-hero.big p { font-size: 1.05rem; }
+.hero-cta { margin-top: 18px; flex-wrap: wrap; }
+.btn.tan { background: var(--tan); border-color: var(--tan); color: var(--sage-dd); }
+.btn.ghost { background: transparent; color: var(--cream); border-color: rgba(255,255,255,.5); }
+.hero-note { font-size: 13px; color: #E4EBDC; }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+.bag-line { border-bottom: 1px solid var(--line-2); padding: 6px 0; }
+.bag-amt { width: 80px; text-align: right; }
+.narrow { max-width: 760px; margin: 0 auto; }
+.track-form { margin-bottom: 16px; }
+.thanks { max-width: 640px; margin: 10px auto; text-align: center; }
+.thanks .thanks-ic { width: 56px; height: 56px; border-radius: 50%; background: var(--sage); color: #fff; font-size: 30px; display: grid; place-items: center; margin: 0 auto 10px; }
+.thanks .big-no { font-size: 1.25rem; }
+.thanks .thanks-lines { text-align: left; margin: 16px auto; max-width: 420px; }
+.thanks .thanks-lines .row { padding: 4px 0; border-bottom: 1px solid var(--line-2); }
+.thanks .row:last-child { justify-content: center; }
+.back-link { display: inline-block; margin-bottom: 14px; font-weight: 600; }
+@media (max-width: 820px) {
+  .site-head { flex-wrap: wrap; gap: 10px; padding: 10px 16px; }
+  .site-menu { display: inline-flex; }
+  .site-nav { display: none; order: 3; width: 100%; flex-direction: column; margin: 0; }
+  .site-head.open .site-nav { display: flex; }
+  .site-signin { padding: 6px 10px; }
+  .site-main { padding: 16px; }
+  .site-foot-in { grid-template-columns: 1fr; gap: 6px; }
+  .shop-hero.big { padding: 26px 20px; }
+  .shop-hero.big h1 { font-size: 1.8rem; }
+  .shop-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+}

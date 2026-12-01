@@ -1,9 +1,10 @@
 # Keeps the live Supabase database in step with the SQL in this repo.
 #
-#  • Every push to main that changes sql/02_functions.sql or sql/03_rls.sql re-runs those two files.
+#  • Every push to main that changes sql/02, 03 or 05 re-runs 02 → 03 → 05.
 #    They only replace functions, views, security policies and grants, so no data is lost.
+#    05 (public storefront) must always run after 03, because 03 removes anonymous access from every function.
 #  • "Reset demo data" (Actions tab → Database → Run workflow → reset) rebuilds everything:
-#    01 → 02 → 03 → 04. This WIPES all data, including the team's test sales, and recreates the demo
+#    01 → 02 → 03 → 04 → 05. This WIPES all data, including the team's test sales, and recreates the demo
 #    story with dates relative to today. Use it the night before a demo or after changing 01/04.
 #
 # One-time setup: Supabase → Connect → "Session pooler" connection string (with your database
@@ -20,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'functions = re-run 02 + 03 (keeps data) · reset = rebuild 01 → 04 (wipes data)'
+        description: 'functions = re-run 02 + 03 + 05 (keeps data) · reset = rebuild 01 → 05 (wipes data)'
         type: choice
         options: [functions, reset]
         default: functions
@@ -78,18 +79,18 @@ jobs:
       - name: Apply functions and security (keeps data)
         if: steps.plan.outputs.mode == 'functions'
         run: |
-          for f in sql/02_functions.sql sql/03_rls.sql; do
+          for f in sql/02_functions.sql sql/03_rls.sql sql/05_public_storefront.sql; do
             echo "::group::$f"
             psql "$DB" -v ON_ERROR_STOP=1 --single-transaction -q -f "$f"
             echo "::endgroup::"
           done
           psql "$DB" -tAc "notify pgrst, 'reload schema'"
-          echo "### ✅ Functions and security policies updated (data kept)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ✅ Functions, security policies and public storefront updated (data kept)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Reset demo data (01 → 04, wipes data)
+      - name: Reset demo data (01 → 05, wipes data)
         if: steps.plan.outputs.mode == 'reset'
         run: |
-          for f in sql/01_schema.sql sql/02_functions.sql sql/03_rls.sql sql/04_seed.sql; do
+          for f in sql/01_schema.sql sql/02_functions.sql sql/03_rls.sql sql/04_seed.sql sql/05_public_storefront.sql; do
             echo "::group::$f"
             psql "$DB" -v ON_ERROR_STOP=1 --single-transaction -q -f "$f"
             echo "::endgroup::"
