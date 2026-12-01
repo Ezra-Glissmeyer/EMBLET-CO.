@@ -67,7 +67,7 @@ function buildShell() {
       h('header', { class: 'topbar' },
         h('button', { class: 'menu-btn sm', 'aria-label': 'Menu', onclick: () => shell.classList.toggle('nav-open') }, '☰'),
         title, h('div', { class: 'spacer' }), live,
-        h('span', { class: 'who' }, (p.full_name || p.email).split(' ')[0], ' · ', p.role),
+        h('span', { class: 'who' }, shortName(p.full_name || p.email), ' · ', p.role),
         h('button', { class: 'sm', title: 'Sign out', onclick: e => signOut(e.currentTarget) }, 'Sign out')),
       content));
   nav.addEventListener('click', () => shell.classList.remove('nav-open'));
@@ -91,6 +91,8 @@ function buildShell() {
     refreshPills();
   }
 }
+// first name for the top bar, keeping titles with the name ("Dr. Wright", not "Dr.")
+const shortName = full => { const w = full.split(' '); return /\.$/.test(w[0]) && w[1] ? w[0] + ' ' + w[1] : w[0]; };
 async function refreshPills() {
   try {
     const { count } = await sb.from('sales_orders').select('id', { count: 'exact', head: true })

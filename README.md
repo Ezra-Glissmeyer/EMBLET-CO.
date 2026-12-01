@@ -15,6 +15,7 @@ A working mini-ERP for **Emblet Co.**, a fictional Utah company that hand-pours 
    3. `sql/03_rls.sql`: Row Level Security, grants, signup trigger, Realtime publication
    4. `sql/04_seed.sql`: demo users, master data and a **14-month simulated history** (takes ~30–90 s)
    5. `sql/05_public_storefront.sql`: the **public storefront** functions (browse, guest checkout, order tracking without logging in). It's re-runnable, changes no data, and can be run on its own. **Always run it after `03_rls.sql`**: 03 removes anonymous access from every function, so re-run 05 whenever you re-run 03.
+   6. `sql/06_demo_customers.sql`: adds the Dr. Wright and Eli Hansen customer logins. It's re-runnable; run it after `04` (the seed removes all demo logins).
 
    The seed is **re-runnable**: run `04_seed.sql` again at any time (e.g. the morning of the demo) to reset all data. All dates are relative to *today*, so the data never goes stale. To rebuild from scratch, run all five again in order.
 3. **Configure the front end.** In *Supabase → Project Settings → API*, copy the **Project URL** and the **anon public** key into `config.js`:
@@ -25,6 +26,16 @@ A working mini-ERP for **Emblet Co.**, a fictional Utah company that hand-pours 
    The anon key is meant to be public, and RLS protects the data. **Never** put the `service_role` key in this repo.
 4. **Publish to GitHub Pages.** Push this folder to a public GitHub repo, then go to *Settings → Pages → Build and deployment → Deploy from a branch → `main` / `(root)`*. After a minute the site is live at `https://<user>.github.io/<repo>/`.
 5. (Optional) In *Supabase → Authentication → URL Configuration*, set the Site URL to your GitHub Pages URL.
+
+### Presentation Hub (admin home page)
+
+Signing in as **admin** opens the **Presentation Hub** (`#/present`; managers can open it too). It puts everything for a short demo on one page, all calculated live:
+- **Inventory ordering rules:** the editable settings (ordering cost, holding %, service z, review period, usage window), the formulas, a worked example, and a table with daily use, σ, lead time, lead-time demand, safety stock, reorder point, EOQ, on hand / on order, status, order quantity and order-by date.
+- **Supplier scorecard:** on-time %, actual vs quoted lead time, fill rate, amount owed, next due date, past-due invoices, score and Keep / Watch / Replace rating.
+- **Sales history:** months of generated history and a monthly sales chart.
+- **One-click links** to all 12 capabilities.
+
+The admin can also open every manager screen: Reorder Review, Suppliers & Scorecard, Settings, Financials and so on.
 
 ### The public storefront (no login needed)
 
@@ -43,8 +54,8 @@ Signed-out visitors use the anonymous key, which can call only four functions fr
 Two things keep the live Supabase project current without anyone re-running SQL by hand:
 
 1. **Code → database (GitHub Actions, `.github/workflows/database.yml`).** One-time setup: in *Supabase → Connect*, copy the **Session pooler** connection string, fill in your database password, and save it in *GitHub → Settings → Secrets and variables → Actions → New repository secret* as `SUPABASE_DB_URL`. Never commit it or paste it in chat.
-   - Every push to `main` that changes `sql/02_functions.sql`, `sql/03_rls.sql` or `sql/05_public_storefront.sql` re-runs 02 → 03 → 05 automatically. That updates functions, reports, security and the public storefront and **keeps all data**.
-   - **Reset demo data:** *Actions → Database → Run workflow*, choose `reset`, and type `RESET`. This runs 01 → 05 and **wipes** everything, including test sales, then rebuilds the demo story for today. Use it the night before a demo, or after changing `01`/`04`.
+   - Every push to `main` that changes `sql/02_functions.sql`, `sql/03_rls.sql` or `sql/05_public_storefront.sql` re-runs 02 → 03 → 05 → 06 automatically. That updates functions, reports, security, the public storefront and the extra demo customers, and **keeps all data**.
+   - **Reset demo data:** *Actions → Database → Run workflow*, choose `reset`, and type `RESET`. This runs 01 → 06 and **wipes** everything, including test sales, then rebuilds the demo story for today. Use it the night before a demo, or after changing `01`/`04`.
 2. **Data that never goes stale (nightly simulated business day).** `04_seed.sql` schedules a `pg_cron` job (`emblet-nightly-day`). After midnight Utah time it adds one realistic day of storefront sales, supplier deliveries, production runs, returns, wholesale orders and payments. It uses the same functions the app uses, so the ledger and GL stay consistent. Orders the team creates in the app join in on their dates: POs arrive, sales orders ship, production orders get issued and completed. Missed nights are caught up, up to 14 days.
    - *Settings → Live business simulation* shows the last day processed. It has an on/off switch (turn it **off** the week of a demo to freeze the story) and a **Catch up now** button.
    - If Settings says the job is *not scheduled*, enable **pg_cron** in *Supabase → Database → Extensions*, then reset (or re-run `04_seed.sql`).
@@ -55,13 +66,15 @@ Two things keep the live Supabase project current without anyone re-running SQL 
 
 | Role | Email | Password | Lands on |
 |---|---|---|---|
-| Admin (everything + user roles) | `admin@emblet.test` | `EmbletAdmin!1` | Dashboard |
+| Admin (everything + user roles) | `admin@emblet.test` | `EmbletAdmin!1` | **Presentation Hub** |
 | Manager | `manager@emblet.test` | `EmbletManager!1` | Dashboard |
 | Cashier | `cashier@emblet.test` | `EmbletCashier!1` | Point of Sale |
 | Production | `production@emblet.test` | `EmbletProduction!1` | Production |
 | Customer (Hannah Whitaker) | `customer@emblet.test` | `EmbletCustomer!1` | Shop |
 | Customer (Mia Fonoti) | `mia@emblet.test` | `EmbletCustomer!1` | Shop |
 | Wholesale customer (Main Street Mercantile) | `parkcity@emblet.test` | `EmbletWholesale!1` | Shop (orders are priced at wholesale) |
+| Customer (Dr. Wright) | `drwright@emblet.test` | `EmbletCustomer!1` | Shop |
+| Customer (Eli Hansen) | `eli.hansen@emblet.test` | `EmbletCustomer!1` | Shop |
 
 Sign in at `#/login`: use the **Sign in** button in the shop header or the **Staff login** link in its footer. Guests don't need an account.
 
@@ -140,6 +153,6 @@ js/app.js             auth, role-based navigation, router, realtime status
 js/lib/               db client, UI kit, scanner, realtime bus, printable docs, product mock-ups
 js/pages/             one module per screen (shop, track and visit are also public)
 js/public/site.js     public storefront layout (header, nav, footer, store hours)
-sql/01..05            database (run in order; 05 = public storefront)
+sql/01..06            database (run in order; 05 = public storefront, 06 = extra demo customers)
 .github/workflows/    database.yml: applies SQL to Supabase on push, plus the manual reset
 ```

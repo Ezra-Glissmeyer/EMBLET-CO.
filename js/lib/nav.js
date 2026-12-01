@@ -2,6 +2,7 @@
 const STAFF = ['manager', 'cashier', 'production'];
 export const ROUTES = [
   { grp: 'Operations' },
+  { path: 'present', title: 'Presentation Hub', ic: '★', roles: ['manager'], mod: './pages/present.js' },
   { path: 'dashboard', title: 'Dashboard', ic: '◎', roles: STAFF, mod: './pages/dashboard.js' },
   { path: 'pos', title: 'Point of Sale', ic: '🛒', roles: ['manager', 'cashier'], mod: './pages/pos.js' },
   { path: 'orders', title: 'Sales Orders', ic: '📦', roles: ['manager', 'cashier'], mod: './pages/orders.js', pill: 'open_pickups' },
@@ -31,7 +32,7 @@ export const ROUTES = [
   { path: 'about', title: 'About this System', ic: 'ⓘ', roles: [...STAFF, 'customer'], mod: './pages/about.js' },
 ];
 // 'public' = anyone, signed in or not (the public storefront). Signed-out visitors have the role 'public'.
-export const HOME = { admin: 'dashboard', manager: 'dashboard', cashier: 'pos', production: 'production', customer: 'shop', public: 'shop' };
+export const HOME = { admin: 'present', manager: 'dashboard', cashier: 'pos', production: 'production', customer: 'shop', public: 'shop' };
 export const can = (r, role) => !!r && (role === 'admin' ? r.roles.some(x => x !== 'customer' && x !== 'public') : r.roles.includes(role));
 export const PUBLIC_PATHS = new Set(ROUTES.filter(r => r.roles?.includes('public')).map(r => r.path));
 

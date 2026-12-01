@@ -48,7 +48,9 @@ export async function receiptNode(sale) {
     h('div', { class: 'r', style: { fontWeight: 700, fontSize: '14px' } }, h('span', {}, 'TOTAL'), h('span', {}, money(sale.total))),
     r('Paid by', sale.payment_method.replace('_', ' ')),
     h('hr'),
-    h('div', { class: 'c' }, h('svg', { class: 'rbc' })),
+    // real SVG element (document.createElement('svg') would not render); scan it at Returns to find this receipt
+    h('div', { class: 'c rbc-wrap' }, document.createElementNS('http://www.w3.org/2000/svg', 'svg')),
+    h('div', { class: 'c', style: { fontSize: '10px', marginTop: '-2px' } }, 'Scan or type this number at Returns & Exchanges'),
     h('div', { class: 'c', style: { fontSize: '11px' } }, s.return_policy),
     h('div', { class: 'c', style: { marginTop: '6px' } }, 'Thanks for keeping it cozy! 🌲'));
 }
@@ -57,7 +59,7 @@ export async function showReceipt(saleOrId) {
   const sale = typeof saleOrId === 'object' ? saleOrId : await loadSale(saleOrId);
   if (!sale) throw new Error('Receipt not found.');
   const node = await receiptNode(sale);
-  const drawBc = n => { const svg = n.querySelector('.rbc'); if (window.JsBarcode && svg) window.JsBarcode(svg, sale.receipt_no, { format: 'CODE128', height: 36, width: 1.4, fontSize: 11, margin: 0 }); };
+  const drawBc = n => { const svg = n.querySelector('.rbc-wrap svg'); if (window.JsBarcode && svg) window.JsBarcode(svg, sale.receipt_no, { format: 'CODE128', height: 46, width: 1.8, fontSize: 13, margin: 4, displayValue: true }); };
   drawBc(node);
   modal({ title: 'Receipt ' + sale.receipt_no, body: node, actions: [
     { label: 'Close' },
