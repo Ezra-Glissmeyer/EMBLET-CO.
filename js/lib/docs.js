@@ -1,6 +1,6 @@
 // Printable documents: receipts, purchase orders.
 import { sb, q, getSettings } from './db.js';
-import { h, money, qty, fmtDT, fmtDate, locName, modal, printNode } from './ui.js';
+import { h, money, qty, fmtDT, fmtDate, locName, modal, printNode, toast } from './ui.js';
 
 const SALE_COLS = 'id, receipt_no, sale_at, location_code, channel, customer_id, sales_order_id, cashier_id, subtotal, line_discounts, order_discount, tax_rate, tax, total, payment_method, note';
 const LINE_COLS = 'id, line_no, item_id, qty, unit_price, line_discount, order_disc_alloc, net_amount, tax_amount, qty_returned';
@@ -25,6 +25,9 @@ export async function loadSale(idOrNo) {
   return { ...sale, lines, customer: cust?.name, cashier: cashier?.full_name, returns: rets || [], ar };
 }
 
+// the POS saves the discount program (e.g. "Military discount (10%)") as the sale note
+const discNote = sale => sale.note && /discount \(/i.test(sale.note) ? sale.note : null;
+
 export async function receiptNode(sale) {
   const s = await getSettings();
   const r = (a, b, cls = '') => h('div', { class: 'r ' + cls }, h('span', {}, a), h('span', {}, b));
@@ -34,7 +37,7 @@ export async function receiptNode(sale) {
       h('div', {}, locName(sale.location_code)), h('div', {}, s.address), h('div', {}, s.phone)),
     h('hr'),
     r('Receipt #', sale.receipt_no), r('Date', fmtDT(sale.sale_at)), r('Cashier', sale.cashier || '—'),
-    sale.customer ? r('Customer', sale.customer) : null, sale.note ? h('div', {}, sale.note) : null,
+    sale.customer ? r('Customer', sale.customer) : null, sale.note && !discNote(sale) ? h('div', {}, sale.note) : null,
     h('hr'),
     sale.lines.map(l => h('div', {},
       h('div', {}, l.items.name),
@@ -43,7 +46,7 @@ export async function receiptNode(sale) {
     h('hr'),
     r('Subtotal', money(sale.subtotal)),
     Number(sale.line_discounts) ? r('Line discounts', '-' + money(sale.line_discounts)) : null,
-    Number(sale.order_discount) ? r('Order discount', '-' + money(sale.order_discount)) : null,
+    Number(sale.order_discount) ? r(discNote(sale) || 'Order discount', '-' + money(sale.order_discount)) : null,
     r(`Sales tax (${(sale.tax_rate * 100).toFixed(2)}%)`, money(sale.tax)),
     h('div', { class: 'r', style: { fontWeight: 700, fontSize: '14px' } }, h('span', {}, 'TOTAL'), h('span', {}, money(sale.total))),
     r('Paid by', sale.payment_method.replace('_', ' ')),
@@ -55,13 +58,45 @@ export async function receiptNode(sale) {
     h('div', { class: 'c', style: { marginTop: '6px' } }, 'Thanks for keeping it cozy! 🌲'));
 }
 
-export async function showReceipt(saleOrId) {
+// Plain-text receipt for email / text message
+async function receiptText(sale) {
+  const s = await getSettings();
+  const L = [`${s.company_name} · ${locName(sale.location_code)}`, `Receipt ${sale.receipt_no} · ${fmtDT(sale.sale_at)}`, ''];
+  for (const l of sale.lines) L.push(`${qty(l.qty)} × ${l.items.name} @ ${money(l.unit_price)} = ${money(l.qty * l.unit_price)}` + (Number(l.line_discount) ? ` (−${money(l.line_discount)})` : ''));
+  L.push('', `Subtotal ${money(sale.subtotal)}`);
+  if (Number(sale.line_discounts)) L.push(`Line discounts −${money(sale.line_discounts)}`);
+  if (Number(sale.order_discount)) L.push(`${discNote(sale) || 'Order discount'} −${money(sale.order_discount)}`);
+  L.push(`Sales tax ${money(sale.tax)}`, `TOTAL ${money(sale.total)} · paid by ${sale.payment_method.replace('_', ' ').toLowerCase()}`, '',
+    `Returns: bring this receipt number (${sale.receipt_no}). ${s.return_policy}`, '', 'Thanks for keeping it cozy!');
+  return L.join('\n');
+}
+
+// "Send receipt" opens the device's own email or messaging app with the receipt filled in (the ERP has no mail server).
+function sendBox(sale, sendTo) {
+  const input = h('input', { type: 'text', value: sendTo || '', placeholder: 'customer@email.com or (801) 555-0100', 'aria-label': 'Send receipt to' });
+  const btn = h('button', { class: 'primary', type: 'button', onclick: async () => {
+    const v = input.value.trim();
+    const email = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(v), phone = /^[+()\d\s.-]+$/.test(v) && v.replace(/\D/g, '').length >= 7;
+    if (!email && !phone) { toast('Enter an email address or a phone number.', 'err'); return; }
+    const text = await receiptText(sale);
+    const subj = `Your Emblet Co. receipt ${sale.receipt_no}`;
+    location.href = email
+      ? `mailto:${encodeURIComponent(v)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(text)}`
+      : `sms:${v.replace(/[^\d+]/g, '')}?&body=${encodeURIComponent(text)}`;
+    toast(email ? 'Your email app opened with the receipt. Press Send there.' : 'Your messages app opened with the receipt. Press Send there.', 'ok', 6000);
+  } }, '✉ Send receipt');
+  input.addEventListener('input', () => { btn.textContent = /^[+()\d\s.-]+$/.test(input.value.trim()) && input.value.trim() ? '💬 Text receipt' : '✉ Email receipt'; });
+  input.dispatchEvent(new Event('input'));
+  return h('div', { class: 'send-receipt no-print' }, h('label', {}, 'Send a digital receipt'), h('div', { class: 'row' }, input, btn));
+}
+
+export async function showReceipt(saleOrId, opts = {}) {
   const sale = typeof saleOrId === 'object' ? saleOrId : await loadSale(saleOrId);
   if (!sale) throw new Error('Receipt not found.');
   const node = await receiptNode(sale);
   const drawBc = n => { const svg = n.querySelector('.rbc-wrap svg'); if (window.JsBarcode && svg) window.JsBarcode(svg, sale.receipt_no, { format: 'CODE128', height: 46, width: 1.8, fontSize: 13, margin: 4, displayValue: true }); };
   drawBc(node);
-  modal({ title: 'Receipt ' + sale.receipt_no, body: node, actions: [
+  modal({ title: 'Receipt ' + sale.receipt_no, body: h('div', {}, node, sendBox(sale, opts.sendTo)), actions: [
     { label: 'Close' },
     { label: '🖨 Print receipt', class: 'primary', onClick: async () => { const n = await receiptNode(sale); drawBc(n); printNode(n); return false; } }] });
 }

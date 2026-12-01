@@ -339,3 +339,5 @@ tfoot td { font-weight: 700; background: var(--paper); border-top: 1px solid var
 .cap .cap-no { grid-row: span 2; width: 30px; height: 30px; border-radius: 50%; background: var(--sage); color: #fff; font-weight: 700; display: grid; place-items: center; }
 .cap span:last-child { font-size: 12.5px; color: var(--ink-3); }
 .rbc-wrap svg { max-width: 100%; }
+.send-receipt { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.send-receipt .row input { flex: 1; min-width: 0; }

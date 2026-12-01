@@ -8,16 +8,26 @@ import { showReceipt } from '../lib/docs.js';
 const ORDER = ['candle_8oz', 'mini_tin', 'soap', 'gift_set', 'accessory'];
 const byCat = (a, b) => ORDER.indexOf(a.category) - ORDER.indexOf(b.category) || a.name.localeCompare(b.name);
 const round2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+// Order-discount programs offered at the register (edit here). Custom keeps the free % / $ entry.
+const DISCOUNTS = [
+  ['', 'No discount', 0],
+  ['FAMILY', 'Family & friends — 5%', 5],
+  ['MILITARY', 'Military — 10%', 10],
+  ['TEACHER', 'Teacher — 10%', 10],
+  ['CUSTOM', 'Custom…', null],
+];
+const isEmail = v => /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(v);
+const isPhone = v => /^[+()\d\s.-]+$/.test(v) && v.replace(/\D/g, '').length >= 7;
 
 export default async function pos(root, ctx) {
   const [items, settings, locs, customers] = await Promise.all([
-    getItems(), getSettings(), getLocations(), q(sb.from('customers').select('id, name, customer_type').eq('customer_type', 'retail').order('name'))]);
+    getItems(), getSettings(), getLocations(), q(sb.from('customers').select('id, name, customer_type, email, phone').eq('customer_type', 'retail').order('name'))]);
   const sellable = items.filter(i => i.active && i.item_type !== 'raw').sort(byCat);
   let loc = ctx.profile.default_location && ctx.profile.default_location !== 'QAH' ? ctx.profile.default_location : 'STR';
   let onHand = {};        // item_id -> qty at selected location
   let allLoc = {};        // item_id -> {loc: qty}
   const cart = [];        // {item, qty, dtype, dval}
-  let odType = 'PCT', odVal = 0, payment = 'CARD', customerId = '';
+  let odType = 'PCT', odVal = 0, odPreset = '', payment = 'CARD', customerId = '', contact = '';
 
   const locSel = select(locs.filter(l => l.sellable).map(l => [l.code, l.name]), loc, { onchange: async e => { loc = e.target.value; await loadStock(); renderAll(); } });
   const search = h('input', { type: 'search', placeholder: 'Search candles, soaps, gift sets…', oninput: () => renderGrid() });
@@ -97,7 +107,19 @@ export default async function pos(root, ctx) {
   function renderCart() {
     const t = calc();
     const short = t.lines.filter(l => l.qty > (onHand[l.item.id] || 0));
-    const custSel = select([['', 'Walk-in customer'], ...customers.map(c => [c.id, c.name])], customerId, { onchange: e => { customerId = e.target.value; } });
+    const custSel = select([['', 'Walk-in customer'], ...customers.map(c => [c.id, c.name])], customerId, { onchange: e => {
+      customerId = e.target.value;
+      const c = customers.find(x => String(x.id) === customerId);
+      if (c && !contact) { contact = c.email || c.phone || ''; contactIn.value = contact; }
+    } });
+    const contactIn = h('input', { type: 'text', inputmode: 'email', autocomplete: 'off', value: contact, placeholder: 'Email or phone for a digital receipt (optional)',
+      'aria-label': 'Receipt email or phone', oninput: e => { contact = e.target.value.trim(); } });
+    const presetSel = select(DISCOUNTS.map(([k, l]) => [k, l]), odPreset, { 'aria-label': 'Order discount', onchange: e => {
+      odPreset = e.target.value;
+      const d = DISCOUNTS.find(x => x[0] === odPreset);
+      if (odPreset === 'CUSTOM') { odType = 'PCT'; odVal = 0; } else { odType = 'PCT'; odVal = d[2]; }
+      renderCart();
+    } });
     const odT = select([['PCT', '%'], ['AMT', '$']], odType, { style: { width: '70px' }, onchange: e => { odType = e.target.value; renderCart(); } });
     const odV = h('input', { type: 'number', min: 0, step: '0.01', value: odVal || '', placeholder: '0', style: { width: '90px' }, onchange: e => { odVal = Number(e.target.value) || 0; renderCart(); } });
     const tender = h('input', { type: 'number', min: 0, step: '0.01', placeholder: 'Cash tendered' });
@@ -107,7 +129,7 @@ export default async function pos(root, ctx) {
     const done = h('button', { class: 'primary block lg', disabled: !cart.length || short.length > 0, onclick: e => run(e.currentTarget, complete) },
       `Complete sale · ${money(t.total)}`);
     cartBox.replaceChildren(
-      h('div', { class: 'card-h' }, h('h2', {}, 'Cart'), h('div', { class: 'spacer' }), cart.length ? h('button', { class: 'sm ghost', onclick: () => { cart.length = 0; odVal = 0; renderCart(); } }, 'Clear') : null),
+      h('div', { class: 'card-h' }, h('h2', {}, 'Cart'), h('div', { class: 'spacer' }), cart.length ? h('button', { class: 'sm ghost', onclick: () => { cart.length = 0; odVal = 0; odPreset = ''; odType = 'PCT'; renderCart(); } }, 'Clear') : null),
       cart.length ? null : empty('Scan or tap a product to start a sale.', '🛒'),
       ...t.lines.map((l, idx) => {
         const oh = onHand[l.item.id] || 0;
@@ -124,25 +146,30 @@ export default async function pos(root, ctx) {
           h('div', { style: { textAlign: 'right' } }, h('button', { class: 'sm ghost', onclick: () => { cart.splice(idx, 1); renderCart(); } }, 'Remove')));
       }),
       cart.length ? h('div', { class: 'stack', style: { marginTop: '12px' } },
-        h('div', { class: 'row' }, h('label', { style: { margin: 0 } }, 'Order discount'), odT, odV),
+        h('div', { class: 'row wrap' }, h('label', { style: { margin: 0 } }, 'Order discount'), presetSel, odPreset === 'CUSTOM' ? odT : null, odPreset === 'CUSTOM' ? odV : null),
         h('div', { class: 'totals' },
           h('div', {}, h('span', {}, 'Subtotal'), h('span', {}, money(t.sub))),
           t.ldt ? h('div', {}, h('span', {}, 'Line discounts'), h('span', {}, '−' + money(t.ldt))) : null,
           t.od ? h('div', {}, h('span', {}, 'Order discount'), h('span', {}, '−' + money(t.od))) : null,
           h('div', {}, h('span', {}, `Sales tax (${(settings.sales_tax_rate * 100).toFixed(2)}%)`), h('span', {}, money(t.tax))),
           h('div', { class: 'grand' }, h('span', {}, 'Total'), h('span', {}, money(t.total)))),
-        custSel, payBtns, payment === 'CASH' ? h('div', {}, tender, change) : null,
+        custSel, h('div', { class: 'field', style: { margin: 0 } }, h('label', {}, 'Send receipt to'), contactIn), payBtns, payment === 'CASH' ? h('div', {}, tender, change) : null,
         short.length ? h('div', { class: 'callout bad' }, 'Not enough stock at this location for: ' + short.map(s => s.item.name).join(', ')) : null,
         done) : null);
   }
   async function complete() {
+    if (contact && !isEmail(contact) && !isPhone(contact)) throw new Error('Enter a valid email address or phone number for the receipt, or leave it blank.');
     const payload = cart.map(l => ({ item_id: l.item.id, qty: l.qty, disc_type: l.dtype, disc_value: l.dval }));
+    const prog = DISCOUNTS.find(x => x[0] === odPreset);
+    // the discount program is saved on the sale (printed on the receipt) so it can be reported on later
+    const note = odVal > 0 ? (odPreset && odPreset !== 'CUSTOM' ? `${prog[1].split(' — ')[0]} discount (${prog[2]}%)` : `Custom discount (${odType === 'PCT' ? odVal + '%' : money(odVal)})`) : null;
     const res = await rpc('post_sale', { p_location: loc, p_lines: payload, p_order_discount: odVal, p_order_discount_type: odType,
-      p_payment_method: payment, p_customer_id: customerId ? Number(customerId) : null });
+      p_payment_method: payment, p_customer_id: customerId ? Number(customerId) : null, p_note: note });
     toast(`Sale ${res.receipt_no} complete · ${money(res.total)}`);
-    cart.length = 0; odVal = 0; customerId = '';
+    const sendTo = contact;
+    cart.length = 0; odVal = 0; odType = 'PCT'; odPreset = ''; customerId = ''; contact = '';
     await loadStock(); renderAll();
-    await showReceipt(res.sale_id);
+    await showReceipt(res.sale_id, { sendTo });
     scanner.focus();
   }
   function renderAll() { renderGrid(); renderCart(); }
