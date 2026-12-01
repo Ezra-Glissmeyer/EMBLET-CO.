@@ -25,6 +25,17 @@ A working mini-ERP for **Emblet Co.**, a fictional Utah company that hand-pours 
 4. **Publish to GitHub Pages.** Push this folder to a public GitHub repo, then go to *Settings → Pages → Build and deployment → Deploy from a branch → `main` / `(root)`*. After a minute the site is live at `https://<user>.github.io/<repo>/`.
 5. (Optional) In *Supabase → Authentication → URL Configuration*, set the Site URL to your GitHub Pages URL.
 
+### Keeping the database live and up to date (automatic)
+
+Two things keep the live Supabase project current without anyone re-running SQL by hand:
+
+1. **Code → database (GitHub Actions, `.github/workflows/database.yml`).** One-time setup: in *Supabase → Connect*, copy the **Session pooler** connection string, fill in your database password, and save it in *GitHub → Settings → Secrets and variables → Actions → New repository secret* as `SUPABASE_DB_URL`. Never commit it or paste it in chat.
+   - Every push to `main` that changes `sql/02_functions.sql` or `sql/03_rls.sql` re-runs them automatically. That updates functions, reports and security and **keeps all data**.
+   - **Reset demo data:** *Actions → Database → Run workflow*, choose `reset`, and type `RESET`. This runs 01 → 04 and **wipes** everything, including test sales, then rebuilds the demo story for today. Use it the night before a demo, or after changing `01`/`04`.
+2. **Data that never goes stale (nightly simulated business day).** `04_seed.sql` schedules a `pg_cron` job (`emblet-nightly-day`). After midnight Utah time it adds one realistic day of storefront sales, supplier deliveries, production runs, returns, wholesale orders and payments. It uses the same functions the app uses, so the ledger and GL stay consistent. Orders the team creates in the app join in on their dates: POs arrive, sales orders ship, production orders get issued and completed. Missed nights are caught up, up to 14 days.
+   - *Settings → Live business simulation* shows the last day processed. It has an on/off switch (turn it **off** the week of a demo to freeze the story) and a **Catch up now** button.
+   - If Settings says the job is *not scheduled*, enable **pg_cron** in *Supabase → Database → Extensions*, then reset (or re-run `04_seed.sql`).
+
 > Running locally: any static server works, e.g. `python3 -m http.server 8000`, then open <http://localhost:8000>. Camera scanning needs HTTPS or `localhost`.
 
 ## 2. Demo logins
@@ -100,6 +111,7 @@ Each navigation menu shows only that role's pages, and the **database** enforces
 - **"Realtime offline" badge**: the app still works; refresh to reconnect. Realtime needs `03_rls.sql` to have run (it adds the tables to the `supabase_realtime` publication).
 - **Camera does not open**: the site must be HTTPS (GitHub Pages is), the browser needs camera permission, and on iPhone use Safari. You can always type the code and press Enter. USB scanners work in any scan box.
 - **Labels print the wrong size**: print at 100% / "Actual size", margins none, letter paper.
+- **The Database workflow fails with a connection error**: use the *Session pooler* string (port 5432, user `postgres.<project-ref>`), not the direct connection (GitHub's servers can't reach the direct host), and check the password in the secret.
 - **The seed timed out in the SQL editor**: run it again (it starts with `set statement_timeout = 0`). It normally finishes in under a minute.
 
 ## 7. Repo layout
@@ -113,4 +125,5 @@ js/app.js             auth, role-based navigation, router, realtime status
 js/lib/               db client, UI kit, scanner, realtime bus, printable docs, product mock-ups
 js/pages/             one module per screen
 sql/01..04            database (run in order)
+.github/workflows/    database.yml: applies SQL to Supabase on push, plus the manual reset
 ```

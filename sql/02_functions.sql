@@ -8,6 +8,7 @@
 
 -- Upgrades for databases built before these settings existed (safe to re-run)
 alter table settings add column if not exists return_window_days int not null default 30;
+alter table settings add column if not exists auto_simulate boolean not null default true;
 drop view if exists v_on_hand;
 
 -- ---------------------------------------------------------------------
@@ -1628,3 +1629,39 @@ begin
   return query select i.id, i.sku, i.name, i.item_type, i.uom, i.barcode, i.price, i.avg_cost from items i
    where upper(i.barcode) = upper(trim(p_code)) or upper(i.sku) = upper(trim(p_code)) limit 1;
 end $$;
+
+-- ---------------------------------------------------------------------
+-- Live simulation status (the nightly job lives in 04_seed.sql, section 9)
+-- ---------------------------------------------------------------------
+create or replace function public.fn_sim_status() returns jsonb
+language plpgsql stable security definer set search_path = public, app as $$
+declare v jsonb := '{}'; v_sched boolean := false;
+begin
+  perform app.require_role(array['manager','cashier','production']);
+  v := jsonb_build_object('enabled', (select auto_simulate from settings where id = 1));
+  begin
+    v := v || (select jsonb_build_object('last_day', l.d, 'last_mode', l.mode, 'last_note', l.note, 'last_ran_at', l.ran_at)
+                 from seed.sim_log l order by l.d desc limit 1)
+           || jsonb_build_object('live_days', (select count(*) from seed.sim_log where mode = 'live'),
+                                 'errors_7d', (select count(*) from seed.sim_log where mode = 'error' and d > app.today() - 7));
+  exception when others then v := v || jsonb_build_object('last_note', 'Demo data not seeded yet (run sql/04_seed.sql).');
+  end;
+  begin
+    execute 'select exists (select 1 from cron.job where jobname = ''emblet-nightly-day'' and active)' into v_sched;
+  exception when others then v_sched := false;
+  end;
+  return v || jsonb_build_object('scheduled', v_sched);
+end $$;
+
+-- "Catch up now" button on Settings (manager): simulates any finished days that haven't run yet
+create or replace function public.sim_catch_up() returns text
+language plpgsql security definer set search_path = public, app as $$
+declare v text;
+begin
+  perform app.require_role(array['manager']);
+  execute 'select seed.run_daily()' into v;
+  return v;
+exception when undefined_function or invalid_schema_name then
+  raise exception 'The simulation is not installed yet: run sql/04_seed.sql.';
+end $$;
+

@@ -1,4 +1,4 @@
-import { sb, q, getSettings, invalidateSettings } from '../lib/db.js';
+import { sb, q, rpc, getSettings, invalidateSettings } from '../lib/db.js';
 import { h, field, select, run, toast, table, badge, fmtDT, confirmBox } from '../lib/ui.js';
 import { onChange } from '../lib/realtime.js';
 
@@ -30,6 +30,7 @@ export default async function settings(root, ctx) {
     const saveBtn = h('button', { class: 'primary lg', onclick: e => run(e.currentTarget, async () => {
       const patch = { updated_at: new Date().toISOString() };
       for (const [k, el] of Object.entries(f)) {
+        if (el.type === 'checkbox') { patch[k] = el.checked; continue; }
         if (el.type !== 'number') { patch[k] = el.value.trim(); continue; }
         if (el.value === '') throw new Error('Every number field needs a value.');
         const v = Number(el.value) / Number(el.dataset.scale || 1);
@@ -59,7 +60,8 @@ export default async function settings(root, ctx) {
           field('Annual holding cost (% of unit cost)', n('holding_cost_pct', '0.1', 100)), field('Service level z-value', n('service_z', '0.01'), '1.28 ≈ 90% · 1.65 ≈ 95% · 2.33 ≈ 99%'),
           field('Review period (days)', n('review_period_days', '1')), field('Usage history window (days)', n('usage_window_days', '1')), field('Candle cure time (days)', n('cure_days', '1'))),
         h('div', { class: 'card' }, h('h2', {}, 'Supplier rating thresholds'), field('Keep if score ≥', n('score_keep_min', '0.5')), field('Watch if score ≥ (else Replace)', n('score_watch_min', '0.5'))),
-        h('div', { class: 'card' }, h('h2', {}, 'Company'), field('Company name', t('company_name')), field('Tagline', t('tagline')), field('Address', t('address')), field('Phone', t('phone')))),
+        h('div', { class: 'card' }, h('h2', {}, 'Company'), field('Company name', t('company_name')), field('Tagline', t('tagline')), field('Address', t('address')), field('Phone', t('phone'))),
+        await simCard(s, f, () => { dirty = true; })),
       h('div', { class: 'row end', style: { marginTop: '14px' } }, saveBtn),
     ];
 
@@ -90,4 +92,26 @@ export default async function settings(root, ctx) {
     if (dirty) { toast('Another user just changed settings — save or reload to see their values.', 'info', 6000); return; }
     render().then(() => toast('Settings were updated by another user', 'info')).catch(() => {});
   }, 300);
+}
+
+// Live business simulation (sql/04_seed.sql section 9): a nightly job posts one realistic day of sales,
+// deliveries, production and payments through the same functions as the app, so the data never goes stale.
+async function simCard(s, f, onDirty) {
+  const st = await rpc('fn_sim_status').catch(e => ({ last_note: e.message }));
+  f.auto_simulate = h('input', { type: 'checkbox', checked: s.auto_simulate !== false, onchange: onDirty });
+  const last = st.last_day
+    ? `Last day processed: ${st.last_day} (${st.last_mode}${st.last_note ? ' — ' + st.last_note : ''}).`
+    : (st.last_note || 'No simulated days yet.');
+  const status = h('p', { class: 'muted' }, last, ' ',
+    st.scheduled ? badge('OK', 'Nightly job scheduled') : badge('BELOW_ROP', 'Nightly job NOT scheduled — enable pg_cron, then re-run 04_seed.sql'),
+    st.errors_7d ? h('span', {}, ' ', badge('BELOW_ROP', `${st.errors_7d} failed day(s) this week`)) : null);
+  const catchUp = h('button', { onclick: e => run(e.currentTarget, async () => {
+    toast(await rpc('sim_catch_up'));
+    simEl.replaceWith(simEl = await simCard(await getSettings(true), f, onDirty));
+  }) }, 'Catch up now');
+  let simEl = h('div', { class: 'card' }, h('h2', {}, 'Live business simulation'),
+    field('Simulate business days automatically', h('label', { class: 'row' }, f.auto_simulate, ' On'),
+      'Every night after midnight (Utah time) the database adds one realistic day of storefront sales, deliveries, production runs, returns and payments. Orders the team creates in the app join in on their dates. Turn it off to freeze the data, for example the week of a demo.'),
+    status, h('div', { class: 'row' }, catchUp));
+  return simEl;
 }

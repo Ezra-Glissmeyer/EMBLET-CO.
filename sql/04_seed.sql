@@ -314,7 +314,7 @@ insert into seed.exp_m
 with recursive ex(top_id, item_id, mult) as (
   select item_id, item_id, 1::numeric from seed.dem
   union all select ex.top_id, b.component_id, ex.mult * b.qty_per from ex join bom_lines b on b.parent_id = ex.item_id),
-months as (select generate_series(date_trunc('month', app.today() - 430)::date, date_trunc('month', app.today() + 60)::date, interval '1 month')::date m)
+months as (select generate_series(date_trunc('month', app.today() - 430)::date, date_trunc('month', app.today() + 800)::date, interval '1 month')::date m)   -- +800 d: room for the nightly job
 select ex.item_id, months.m,
        sum(d.base * seed.season(d.profile, extract(month from months.m)::int) * seed.growth(months.m) * 1.25 * ex.mult)
   from ex join seed.dem d on d.item_id = ex.top_id cross join months group by 1, 2;
@@ -327,9 +327,31 @@ create table seed.ret_plan(sale_id int, due date);
 create table seed.ws_next(customer_id int primary key, next_date date);
 
 -- ---------- 7. the simulation ----------
-do $$
+-- One business day = seed.simulate_day(). The seed calls it for every day of history (p_live = false,
+-- which also keeps the scripted demo stories). After the seed, a scheduled job (bottom of this file)
+-- calls it once a night for the day that just ended (p_live = true), so the business keeps running.
+create table seed.sim_log(d date primary key, ran_at timestamptz not null default now(), mode text not null, note text);
+
+-- supplier personality: 1 reliable, 2 often late, 3 short-ships (and late), 4-6 mixed
+create or replace function seed.po_personality(p_sup int, out late int, out fill numeric) language plpgsql volatile as $$
+begin
+  late := case p_sup
+     when 1 then case when random()::numeric < 0.08 then -1 else 0 end
+     when 2 then case when random()::numeric < 0.38 then 1 + floor(random()::numeric * 3)::int else 0 end
+     when 3 then case when random()::numeric < 0.62 then 3 + floor(random()::numeric * 5)::int else 0 end
+     when 4 then case when random()::numeric < 0.25 then 1 + floor(random()::numeric * 3)::int else 0 end
+     when 5 then case when random()::numeric < 0.30 then 1 + floor(random()::numeric * 4)::int else 0 end
+     else        case when random()::numeric < 0.12 then 1 + floor(random()::numeric * 2)::int else 0 end end;
+  fill := case p_sup
+     when 3 then case when random()::numeric < 0.78 then 0.55 + random()::numeric * 0.2 else 1 end
+     when 4 then case when random()::numeric < 0.10 then 0.9 else 1 end
+     when 6 then case when random()::numeric < 0.05 then 0.9 else 1 end
+     else 1 end;
+end $$;
+
+create or replace function seed.simulate_day(d date, p_today date, p_live boolean) returns void language plpgsql as $$
 declare
-  v_today date := app.today(); v_start date := app.today() - 425; d date; v_now timestamptz := now();
+  v_today date := p_today; v_hist boolean := not p_live; v_now timestamptz := now();
   u_mgr uuid := 'e0000000-0000-4000-8000-000000000002'; u_cash uuid := 'e0000000-0000-4000-8000-000000000003';
   u_prod uuid := 'e0000000-0000-4000-8000-000000000004';
   v_j bigint; r record; r2 record; it record; i int; k int; n int; v_m int; v_dowf numeric; v_g numeric;
@@ -341,8 +363,358 @@ declare
   v_no_reorder text[] := array['FO-COCOA','BOX-LG']; v_nl int;
 begin
   select array_agg(id) into v_retail from customers where customer_type = 'retail';
-  insert into seed.ws_next select id, v_start + 3 + (random()::numeric * 12)::int from customers where customer_type = 'wholesale';
+  v_m := extract(month from d)::int;
+  v_dowf := seed.dowf(d);
+  v_g := seed.growth(d);
 
+  if p_live then
+    -- orders created in the app (by staff, customers or the demo story) join the simulated business:
+    -- POs arrive per the supplier's personality; sales orders are shipped on their requested date;
+    -- production orders are issued / completed when their planned times have passed.
+    for r in select p.id, p.supplier_id, p.expected_date from purchase_orders p
+              where p.status in ('ORDER_SENT','PARTIALLY_RECEIVED') and not exists (select 1 from seed.po_plan pp where pp.po_id = p.id) loop
+      select late, fill into v_late, v_fill from seed.po_personality(r.supplier_id);
+      insert into seed.po_plan values (r.id, greatest(r.expected_date + v_late, d), v_fill);
+    end loop;
+    insert into seed.so_due(so_id, due, kind)
+      select o.id, o.requested_date, 'APP' from sales_orders o
+       where o.status in ('ORDER_PLACED','PARTIALLY_FULFILLED') and o.requested_date <= d
+      on conflict (so_id) do nothing;
+    for r in select m.*, i.category from production_orders m join items i on i.id = m.item_id
+              where m.status = 'PLANNED' and m.planned_start < app.day_start(d + 1) loop
+      begin
+        perform app._issue_mo(r.id, greatest(r.planned_start, seed.ts(d, 7)), u_prod);
+      exception when others then null;    -- components short: it waits for the next delivery
+      end;
+    end loop;
+    for r in select m.*, i.category, i.sku from production_orders m join items i on i.id = m.item_id
+              where m.status = 'IN_PROGRESS' and m.planned_finish < app.day_start(d + 1) loop
+      v_rate := case when r.sku = 'CND-BEEHIVE' then 0.085 when r.category = 'candle_8oz' then 0.04
+                     when r.category = 'mini_tin' then 0.03 when r.category = 'soap' then 0.025 else 0.006 end;
+      v_scrap := least(r.qty_started - 1, greatest(0, round(r.qty_started * v_rate * (0.3 + random()::numeric * 1.4))));
+      v_reason := case when r.category = 'soap' then 'AIR_BUBBLES' when r.category in ('candle_8oz','mini_tin') then 'WET_SPOTS' else 'LABEL_MISPRINT' end;
+      v_fin_ts := greatest(r.planned_finish, r.actual_start + interval '1 hour');
+      begin
+        perform app._complete_mo(r.id, r.qty_started - v_scrap, v_scrap, case when v_scrap > 0 then v_reason end, r.actual_start, v_fin_ts, u_prod);
+      exception when others then null;
+      end;
+    end loop;
+  end if;
+
+  -- (a) supplier deliveries arriving today
+  for r in select p.*, pp.fill from seed.po_plan pp join purchase_orders p on p.id = pp.po_id
+            where (pp.arrive = d and p.status = 'ORDER_SENT')
+               or (p_live and pp.arrive <= d and p.status in ('ORDER_SENT','PARTIALLY_RECEIVED')) loop
+    select jsonb_agg(jsonb_build_object('po_line_id', id, 'qty',
+             case when r.fill >= 1 then qty_ordered - qty_received
+                  else least(qty_ordered - qty_received, greatest(1, floor(qty_ordered * (r.fill + (random()::numeric - 0.5) * 0.1)))) end))
+      into v_lines from po_lines where po_id = r.id and qty_received < qty_ordered;
+    if v_lines is null then continue; end if;
+    perform app._receive_po(r.id, r.ship_to, v_lines, d, u_mgr);
+    if r.fill < 1 then update purchase_orders set status = 'CLOSED' where id = r.id; end if;   -- short-shipped; supplier won't ship the rest
+  end loop;
+  update purchase_orders set status = 'CLOSED' where status = 'RECEIVED' and order_date < d - 30;
+
+  -- (b) pay suppliers (2/10 terms: on the discount date; others: day before due) — a few deliberately left unpaid
+  for r in select a.*, s.payment_terms from ap_invoices a join suppliers s on s.id = a.supplier_id
+            where a.status = 'OPEN'
+              and ((v_hist and (case when s.payment_terms = '2/10 Net 30' then a.discount_date else a.due_date - 1 end) = d
+                    and not (a.supplier_id = 3 and a.due_date >= v_today - 25)
+                    and not (a.supplier_id = 5 and a.due_date >= v_today - 12))
+                or (p_live and (case when s.payment_terms = '2/10 Net 30' then a.discount_date else a.due_date - 1 end)
+                               + case a.supplier_id when 3 then 10 when 5 then 4 else 0 end <= d)) loop
+    perform app._pay_ap(r.id, null, d, true, u_mgr);
+  end loop;
+
+  -- (c) wholesale customers pay (Red Cliffs pays late)
+  for r in select a.*, c.name from ar_invoices a join customers c on c.id = a.customer_id
+            where a.status = 'OPEN'
+              and ((v_hist and a.due_date + case when c.name = 'Red Cliffs Gift Co.' then 12 else -3 end = d
+                    and not (c.name = 'Red Cliffs Gift Co.' and a.due_date >= v_today - 30))
+                or (p_live and a.due_date + case when c.name = 'Red Cliffs Gift Co.' then 12 else -3 end <= d)) loop
+    perform app._ar_payment(r.id, r.amount - r.amount_paid, d, u_mgr);
+  end loop;
+
+  -- (d) monthly operating expenses (posted on the 1st)
+  if extract(day from d) = 1 then
+    v_j := app.new_journal();
+    v_amt := round(7400 * v_g * (case when v_m in (11,12) then 1.25 else 1 end), 2);
+    perform app.gl(v_j, d, '6000', v_amt, 'EXPENSE', 'PAYROLL-' || to_char(d,'YYYYMM'), 'Payroll', u_mgr);
+    perform app.gl(v_j, d, '6100', 3450, 'EXPENSE', 'RENT-' || to_char(d,'YYYYMM'), 'Rent: Orem, Springville, Provo', u_mgr);
+    perform app.gl(v_j, d, '6200', round(520 + case when v_m in (12,1,2) then 260 else 0 end + random()::numeric * 80, 2), 'EXPENSE', 'UTIL-' || to_char(d,'YYYYMM'), 'Utilities', u_mgr);
+    perform app.gl(v_j, d, '6300', case when v_m in (10,11,12) then 950 else 420 end, 'EXPENSE', 'MKT-' || to_char(d,'YYYYMM'), 'Marketing & markets', u_mgr);
+    select round(coalesce(sum(amount), 0) * 0.026, 2) into v_amt from payments
+     where method = 'CARD' and paid_at >= app.day_start((d - interval '1 month')::date) and paid_at < app.day_start(d);
+    perform app.gl(v_j, d, '6400', v_amt, 'EXPENSE', 'CARD-' || to_char(d,'YYYYMM'), 'Card processing fees', u_mgr);
+    select -sum(debit - credit) into v_amt from gl_entries where journal_id = v_j;
+    perform app.gl(v_j, d, '1000', v_amt, 'EXPENSE', 'EXP-' || to_char(d,'YYYYMM'), 'Cash paid', u_mgr);
+  end if;
+
+  -- (e) move bulk raw materials Warehouse -> Workshop when the Workshop runs low
+  for r in select i.id, i.uom, seed.exp(i.id, d) e, app.on_hand(i.id, 'WKS') wks, app.on_hand(i.id, 'WHS') whs
+             from items i where i.item_type = 'raw' loop
+    if r.e > 0 and r.wks < r.e * 12 and r.whs > 0 then
+      v_q := least(r.whs, ceil(r.e * 25));
+      if v_q > 0 then perform app._transfer(r.id, 'WHS', 'WKS', v_q, 'Replenish workshop', seed.ts(d, 7), u_prod); end if;
+    end if;
+  end loop;
+
+  -- (f) production: make what is running low (candles, soaps, tins first; then gift-set assembly)
+  if extract(dow from d) between 1 and 5 then
+    for it in select i.*, seed.exp(i.id, d + 7) e,
+                 (select coalesce(sum(qty),0) from inventory_balances b where b.item_id = i.id and b.location_code <> 'QAH') pos,
+                 (select coalesce(sum(l.qty_ordered - l.qty_fulfilled),0) from so_lines l join sales_orders o on o.id = l.so_id
+                   where l.item_id = i.id and o.status in ('ORDER_PLACED','PARTIALLY_FULFILLED')) open_so
+                from items i where i.item_type in ('finished','kit') order by (i.item_type = 'kit'), i.sku loop
+      if v_hist and ((d >= v_today - 9 and it.sku = 'CND-COCOA') or (d >= v_today - 30 and it.sku in ('SOAP-LIZ','CND-TIEDYE')) or d = v_today) then continue; end if;
+      if it.pos >= it.e * 8 + it.open_so then continue; end if;
+      v_need := greatest(it.batch_size, ceil((it.e * 45 + it.open_so - it.pos) / it.batch_size) * it.batch_size);
+      v_need := least(v_need, it.batch_size * 3);
+      -- pull components to the workshop if they sit in the warehouse
+      for r in select b.component_id, b.qty_per from bom_lines b where b.parent_id = it.id loop
+        v_oh := app.on_hand(r.component_id, 'WKS');
+        if v_oh < v_need * r.qty_per and app.on_hand(r.component_id, 'WHS') > 0 then
+          perform app._transfer(r.component_id, 'WHS', 'WKS', least(app.on_hand(r.component_id, 'WHS'), ceil(v_need * r.qty_per - v_oh)),
+                                'Stage for production', seed.ts(d, 6.5), u_prod);
+        end if;
+      end loop;
+      select floor(min(app.on_hand(b.component_id, 'WKS') / b.qty_per)) into v_feas from bom_lines b where b.parent_id = it.id;
+      v_need := least(v_need, floor(v_feas / 12) * 12);
+      if v_need < 12 then continue; end if;
+      v_rate := case it.category when 'candle_8oz' then 18 when 'mini_tin' then 24 when 'soap' then 30 else 12 end;
+      v_hrs := v_need / v_rate;
+      v_start_ts := seed.ts(d, 7 + random()::numeric * 1.5);
+      v_pf := v_start_ts + make_interval(secs => (v_hrs * 3600)::float8);
+      v_mo := app._create_mo(it.id, v_need, 'WKS', v_start_ts, v_pf, u_prod);
+      update production_orders set created_at = v_start_ts - interval '1 day' where id = v_mo;
+      perform app._issue_mo(v_mo, v_start_ts + make_interval(mins => (random()::numeric * 25)::int), u_prod);
+      -- quality: scrap rates by product line (Beehive's beeswax blend is the troublemaker)
+      v_rate := case when it.sku = 'CND-BEEHIVE' then 0.085 when it.category = 'candle_8oz' then 0.04
+                     when it.category = 'mini_tin' then 0.03 when it.category = 'soap' then 0.025 else 0.006 end;
+      v_scrap := least(v_need - 1, greatest(0, round(v_need * v_rate * (0.3 + random()::numeric * 1.4))));
+      v_reasons := case when it.sku = 'CND-BEEHIVE' then array['FROSTING','FROSTING','SINKHOLE','WET_SPOTS','WICK_OFF_CENTER']
+                        when it.category in ('candle_8oz','mini_tin') then array['FROSTING','WET_SPOTS','SINKHOLE','WICK_OFF_CENTER','WICK_OFF_CENTER','LABEL_MISPRINT']
+                        when it.category = 'soap' then array['AIR_BUBBLES','AIR_BUBBLES','SEPARATION','LABEL_MISPRINT']
+                        else array['LABEL_MISPRINT'] end;
+      v_reason := v_reasons[1 + floor(random()::numeric * array_length(v_reasons, 1))::int];
+      v_fin_ts := v_start_ts + make_interval(secs => (v_hrs * 3600 * (0.84 + random()::numeric * 0.24))::float8);
+      perform app._complete_mo(v_mo, v_need - v_scrap, v_scrap, case when v_scrap > 0 then v_reason end,
+                               v_start_ts + make_interval(mins => (random()::numeric * 12)::int), v_fin_ts, u_prod);
+      -- send some overflow to the warehouse
+      if it.item_type = 'finished' and random()::numeric < 0.35 then
+        perform app._transfer(it.id, 'WKS', 'WHS', floor((v_need - v_scrap) * 0.25), 'Overflow to warehouse', v_fin_ts + interval '30 min', u_prod);
+      end if;
+    end loop;
+  end if;
+
+  -- (g) keep the storefront stocked (transfer from Workshop, then Warehouse)
+  for it in select i.id, seed.exp(i.id, d) / 1.25 e, app.on_hand(i.id, 'STR') str from items i
+             where i.item_type in ('finished','kit','resale') loop
+    if it.e > 0 and it.str < it.e * 5 then
+      v_need := ceil(it.e * 12 - it.str);
+      v_q := least(v_need, app.on_hand(it.id, 'WKS'));
+      if v_q > 0 then perform app._transfer(it.id, 'WKS', 'STR', v_q, 'Storefront replenishment', seed.ts(d, 9), u_cash); end if;
+      v_need := v_need - greatest(v_q, 0);
+      v_q := least(v_need, app.on_hand(it.id, 'WHS'));
+      if v_q > 0 then perform app._transfer(it.id, 'WHS', 'STR', v_q, 'Storefront replenishment', seed.ts(d, 9), u_cash); end if;
+    end if;
+  end loop;
+
+  -- (h) purchasing: reorder raw materials / resale items by supplier (one PO per supplier per day)
+  if extract(dow from d) between 1 and 5 then
+    for v_sup in 1..6 loop
+      v_lines := '[]';
+      for it in select i.*, s.quoted_lead_days lt from items i join suppliers s on s.id = i.preferred_supplier_id
+                 where i.preferred_supplier_id = v_sup and i.item_type in ('raw','resale') loop
+        if v_hist and ((d >= v_today - 26 and it.sku = any(v_no_reorder)) or (d >= v_today - 14 and it.sku = 'WCK-08')) then continue; end if;
+        v_exp := seed.exp(it.id, d + it.lt);
+        if v_exp <= 0 then continue; end if;
+        select coalesce(sum(qty), 0) into v_pos from inventory_balances where item_id = it.id and location_code <> 'QAH';
+        v_pos := v_pos + coalesce((select sum(pl.qty_ordered - pl.qty_received) from po_lines pl join purchase_orders p on p.id = pl.po_id
+                                    where pl.item_id = it.id and p.status in ('ORDER_SENT','PARTIALLY_RECEIVED')), 0);
+        v_need := coalesce((select max(b.qty_per * p.batch_size) from bom_lines b join items p on p.id = b.parent_id where b.component_id = it.id), 0);
+        if v_pos < v_exp * (it.lt + 14) + v_need then
+          v_q := v_exp * (it.lt + 40) + v_need - v_pos;
+          v_q := case it.uom when 'lb' then ceil(v_q / 25) * 25 when 'oz' then ceil(v_q / 16) * 16 else ceil(v_q / 24) * 24 end;
+          v_lines := v_lines || jsonb_build_object('item_id', it.id, 'qty', v_q);
+        end if;
+      end loop;
+      if jsonb_array_length(v_lines) > 0 then
+        v_po := app._create_po(v_sup, case when v_sup in (1,3) and random()::numeric < 0.5 then 'WHS' else 'WKS' end, v_lines, d, null, u_mgr);
+        -- supplier personality: 1 reliable, 2 often late, 3 short-ships (and late), 4-6 mixed
+        select late, fill into v_late, v_fill from seed.po_personality(v_sup);
+        insert into seed.po_plan values (v_po, (select expected_date from purchase_orders where id = v_po) + v_late, v_fill);
+      end if;
+    end loop;
+  end if;
+
+  -- (i) wholesale boutiques place orders every ~2-3 weeks (heavier on holiday items in Q4)
+  for r in select * from seed.ws_next where (next_date = d and d < v_today - 9) or (p_live and next_date <= d) loop
+    select array_agg(dm.item_id), array_agg(dm.base * seed.season(dm.profile, extract(month from d + 7)::int))
+      into ids, lams from seed.dem dm join items i on i.id = dm.item_id where i.item_type in ('finished','kit');
+    v_tot := 0; cum := '{}';
+    for i in 1..array_length(ids, 1) loop v_tot := v_tot + lams[i]; cum := cum || v_tot; end loop;
+    v_lines := '[]'; v_seen := '{}';
+    for k in 1..(4 + floor(random()::numeric * 4)::int) loop
+      v_item := seed.pick(ids, cum);
+      if v_item = any(v_seen) then continue; end if;
+      v_seen := v_seen || v_item;
+      v_lines := v_lines || jsonb_build_object('item_id', v_item, 'qty', 6 * (1 + floor(random()::numeric * case when v_m in (10,11,12) then 4 else 2 end)));
+    end loop;
+    v_so := app._create_so(r.customer_id, 'WHOLESALE', 'WHS', d + 7, v_lines, null, seed.ts(d, 10), u_mgr);
+    insert into seed.so_due values (v_so, d + 7, 'WS');
+    update seed.ws_next set next_date = d + 14 + floor(random()::numeric * 9)::int where customer_id = r.customer_id;
+  end loop;
+
+  -- (j) online pickup orders from retail customers
+  if random()::numeric < 0.45 and (p_live or d < v_today - 2) then
+    select array_agg(dm.item_id), array_agg(dm.base * seed.season(dm.profile, v_m)) into ids, lams from seed.dem dm;
+    v_tot := 0; cum := '{}';
+    for i in 1..array_length(ids, 1) loop v_tot := v_tot + lams[i]; cum := cum || v_tot; end loop;
+    v_lines := '[]'; v_seen := '{}';
+    for k in 1..(1 + floor(random()::numeric * 3)::int) loop
+      v_item := seed.pick(ids, cum);
+      if v_item = any(v_seen) then continue; end if;
+      v_seen := v_seen || v_item;
+      v_lines := v_lines || jsonb_build_object('item_id', v_item, 'qty', 1 + floor(random()::numeric * 2));
+    end loop;
+    v_so := app._create_so(v_retail[1 + floor(random()::numeric * array_length(v_retail, 1))::int], 'ONLINE_PICKUP', 'STR',
+                           d + 1 + floor(random()::numeric * 2)::int, v_lines, 'Website pickup order', seed.ts(d, 8 + random()::numeric * 12), u_cash);
+    insert into seed.so_due select v_so, requested_date, 'PICKUP' from sales_orders where id = v_so;
+  end if;
+
+  -- (k) fulfil sales orders due today (wholesale picks from the warehouse; pickups at the storefront)
+  for r in select sd.*, o.location_code loc, o.status from seed.so_due sd join sales_orders o on o.id = sd.so_id
+            where sd.due <= d and o.status in ('ORDER_PLACED','PARTIALLY_FULFILLED') and d < v_today loop
+    for r2 in select l.item_id, l.qty_ordered - l.qty_fulfilled q from so_lines l where l.so_id = r.so_id and l.qty_ordered > l.qty_fulfilled loop
+      v_oh := app.on_hand(r2.item_id, r.loc);
+      if v_oh < r2.q then
+        v_q := least(r2.q - v_oh, app.on_hand(r2.item_id, 'WKS'));
+        if v_q > 0 then perform app._transfer(r2.item_id, 'WKS', r.loc, v_q, 'Pick for order', seed.ts(d, 8.5), u_cash); end if;
+        v_oh := app.on_hand(r2.item_id, r.loc);
+        if v_oh < r2.q and r.loc <> 'WHS' then
+          v_q := least(r2.q - v_oh, app.on_hand(r2.item_id, 'WHS'));
+          if v_q > 0 then perform app._transfer(r2.item_id, 'WHS', r.loc, v_q, 'Pick for order', seed.ts(d, 8.5), u_cash); end if;
+        end if;
+      end if;
+    end loop;
+    begin
+      perform app._fulfill_so(r.so_id, null, case when random()::numeric < 0.2 then 'CASH' else 'CARD' end, seed.ts(d, 11 + random()::numeric * 6), u_cash);
+    exception when others then null;   -- nothing available yet: stays on backorder, retry tomorrow
+    end;
+    update seed.so_due set tries = tries + 1 where so_id = r.so_id;
+    if (select status from sales_orders where id = r.so_id) = 'FULFILLED'
+       or (r.tries >= 6 and (select status from sales_orders where id = r.so_id) = 'PARTIALLY_FULFILLED') then
+      update so_lines set backordered = false where so_id = r.so_id;
+      update sales_orders set status = 'CLOSED', updated_at = seed.ts(d, 18) where id = r.so_id;
+    end if;
+  end loop;
+
+  -- (l) storefront POS sales (closed Sundays)
+  if v_dowf > 0 then
+    select array_agg(dm.item_id order by dm.item_id),
+           array_agg(dm.base * seed.season(dm.profile, v_m) * v_g * v_dowf order by dm.item_id)
+      into ids, lams from seed.dem dm;
+    v_tot := 0; cum := '{}';
+    for i in 1..array_length(ids, 1) loop v_tot := v_tot + lams[i]; cum := cum || v_tot; end loop;
+    n := seed.poisson(v_tot / 1.95);
+    for k in 1..n loop
+      v_lines := '[]'; v_seen := '{}';
+      v_nl := case when random()::numeric < 0.55 then 1 when random()::numeric < 0.62 then 2 when random()::numeric < 0.7 then 3 else 4 end;
+      for i in 1..v_nl loop
+        v_item := seed.pick(ids, cum);
+        if v_item = any(v_seen) then continue; end if;
+        select category into v_cat from items where id = v_item;
+        v_qty := case when v_cat = 'soap' then (case when random()::numeric < 0.6 then 1 when random()::numeric < 0.75 then 2 else 3 end)
+                      else (case when random()::numeric < 0.88 then 1 when random()::numeric < 0.83 then 2 else 3 end) end;
+        v_qty := least(v_qty, app.on_hand(v_item, 'STR'));
+        if v_qty <= 0 then continue; end if;      -- out of stock at the store = lost sale
+        v_seen := v_seen || v_item;
+        v_lines := v_lines || case when random()::numeric < 0.03
+                     then jsonb_build_object('item_id', v_item, 'qty', v_qty, 'disc_type', 'PCT', 'disc_value', 20)
+                     else jsonb_build_object('item_id', v_item, 'qty', v_qty) end;
+      end loop;
+      if jsonb_array_length(v_lines) = 0 then continue; end if;
+      v_start_ts := seed.ts(d, 10 + 9 * (k - 0.5) / n + (random()::numeric - 0.5) * 0.3);
+      if v_start_ts > v_now then exit; end if;
+      v_amt := random()::numeric;
+      v_sale := app._post_sale('STR', v_lines,
+                  case when v_amt < 0.10 then 10 when v_amt < 0.13 then 5 else 0 end,
+                  case when v_amt < 0.10 then 'PCT' else 'AMT' end,
+                  case when random()::numeric < 0.18 then 'CASH' else 'CARD' end, 'POS',
+                  case when random()::numeric < 0.2 then v_retail[1 + floor(random()::numeric * array_length(v_retail, 1))::int] end,
+                  v_start_ts, u_cash);
+      if random()::numeric < 0.032 then insert into seed.ret_plan values (v_sale, d + 1 + floor(random()::numeric * 18)::int); end if;
+    end loop;
+  end if;
+
+  -- (m) returns & exchanges coming back today
+  for r in select rp.sale_id from seed.ret_plan rp where (rp.due = d or (p_live and rp.due < d)) and d < v_today loop
+    delete from seed.ret_plan where sale_id = r.sale_id;
+    select sl.id, sl.item_id, i.category, i.sku into r2 from sale_lines sl join items i on i.id = sl.item_id
+     where sl.sale_id = r.sale_id and sl.qty > sl.qty_returned order by random()::numeric limit 1;
+    if r2.id is null then continue; end if;
+    v_reasons := case when r2.sku = 'CND-BEEHIVE' then array['WICK_DROWNED','WICK_DROWNED','TUNNELING','CHANGED_MIND','WRONG_SCENT']
+                      when r2.sku = 'CND-TIEDYE' then array['WEAK_SCENT_THROW','WEAK_SCENT_THROW','CHANGED_MIND','WRONG_SCENT']
+                      when r2.category in ('candle_8oz','mini_tin') then array['CHANGED_MIND','CHANGED_MIND','WRONG_SCENT','WRONG_SCENT','TUNNELING','CRACKED_JAR','WEAK_SCENT_THROW','WICK_DROWNED']
+                      when r2.category = 'soap' then array['CHANGED_MIND','WRONG_SCENT','WRONG_SCENT','SOAP_SWEATING','SOAP_SWEATING']
+                      else array['CHANGED_MIND','DAMAGED_IN_TRANSIT'] end;
+    v_reason := v_reasons[1 + floor(random()::numeric * array_length(v_reasons, 1))::int];
+    v_disp := case when v_reason in ('CHANGED_MIND','WRONG_SCENT') then 'RESTOCK'
+                   when v_reason in ('CRACKED_JAR','DAMAGED_IN_TRANSIT') then 'SCRAP'
+                   when random()::numeric < 0.6 then 'QA_HOLD' else 'SCRAP' end;
+    v_ret_lines := jsonb_build_array(jsonb_build_object('sale_line_id', r2.id, 'qty', 1, 'reason_code', v_reason, 'disposition', v_disp));
+    if v_reason in ('CHANGED_MIND','WRONG_SCENT') and random()::numeric < 0.35 then
+      select i.id into v_item from items i where i.category = r2.category and i.id <> r2.item_id and app.on_hand(i.id, 'STR') > 0
+       order by random()::numeric limit 1;
+      if v_item is not null then
+        perform app._process_exchange(r.sale_id, v_ret_lines, jsonb_build_array(jsonb_build_object('item_id', v_item, 'qty', 1)),
+                                      'STR', 'CARD', seed.ts(d, 12 + random()::numeric * 5), u_cash);
+        continue;
+      end if;
+    end if;
+    perform app._process_return(r.sale_id, v_ret_lines, case when random()::numeric < 0.2 then 'CASH' else 'CARD' end, 'STR',
+                                seed.ts(d, 12 + random()::numeric * 5), u_cash, false, null);
+  end loop;
+
+  -- (n) Monday QA inspections of returned goods (recent returns stay in QA Hold for the demo)
+  if extract(dow from d) = 1 and (p_live or d < v_today - 14) then
+    for r in select item_id, qty from inventory_balances where location_code = 'QAH' and qty > 0 loop
+      v_q := floor(r.qty * 0.5);
+      if v_q > 0 then perform app._transfer(r.item_id, 'QAH', 'STR', v_q, 'Passed QA inspection', seed.ts(d, 9.5), u_mgr); end if;
+      if r.qty - v_q > 0 then perform app._adjust(r.item_id, 'QAH', -(r.qty - v_q), 'QA_SCRAP', 'Failed QA inspection', seed.ts(d, 9.6), u_mgr); end if;
+    end loop;
+  end if;
+
+  -- (o) mid-month cycle counts, testers, breakage
+  if extract(day from d) = 15 and d < v_today then
+    for r in select i.id from items i where i.item_type = 'raw' and app.on_hand(i.id, 'WKS') > 20 order by random()::numeric limit 3 loop
+      v_oh := app.on_hand(r.id, 'WKS');
+      v_q := round(v_oh * (1 + seed.normal()::numeric * 0.015)) - v_oh;
+      if v_q <> 0 then perform app._adjust(r.id, 'WKS', v_q, 'CYCLE_COUNT', 'Monthly cycle count', seed.ts(d, 17), u_prod, 'CYCLE_COUNT'); end if;
+    end loop;
+    for r in select i.id from items i where i.category = 'candle_8oz' and app.on_hand(i.id, 'STR') > 4 order by random()::numeric limit 2 loop
+      perform app._adjust(r.id, 'STR', -1, 'SAMPLE_USE', 'New tester jar for the shelf', seed.ts(d, 9.2), u_cash);
+    end loop;
+    if app.on_hand((select id from items where sku = 'JAR-08'), 'WKS') > 10 then
+      perform app._adjust((select id from items where sku = 'JAR-08'), 'WKS', -(1 + floor(random()::numeric * 4))::numeric, 'DAMAGED', 'Dropped case', seed.ts(d, 15), u_prod);
+    end if;
+    if random()::numeric < 0.3 and app.on_hand((select id from items where sku = 'LBL-CND'), 'WKS') > 0 then
+      perform app._adjust((select id from items where sku = 'LBL-CND'), 'WKS', (12 + floor(random()::numeric * 30))::numeric, 'FOUND', 'Found a sleeve behind the shelf', seed.ts(d, 16), u_prod);
+    end if;
+  end if;
+  if v_hist and d = v_today - 160 then
+    perform app._adjust((select id from items where sku = 'FO-RAIN'), 'WKS', -16, 'EXPIRED_FRAGRANCE', 'Bottle oxidized past shelf life', seed.ts(d, 14), u_prod);
+  end if;
+end $$;
+
+do $$
+declare
+  v_today date := app.today(); v_start date := app.today() - 425; d date;
+  u_mgr uuid := 'e0000000-0000-4000-8000-000000000002';
+  v_j bigint; r record; it record; v_q numeric;
+begin
+  insert into seed.ws_next select id, v_start + 3 + (random()::numeric * 12)::int from customers where customer_type = 'wholesale';
   -- opening balances: cash + ~25 days of finished goods + ~40 days of materials
   v_j := app.new_journal();
   perform app.gl(v_j, v_start, '1000', 35000, 'OPENING', 'OPEN-1', 'Opening cash', u_mgr);
@@ -372,320 +744,9 @@ begin
   d := v_start - 1;
   while d < v_today loop
     d := d + 1;
-    v_m := extract(month from d)::int;
-    v_dowf := seed.dowf(d);
-    v_g := seed.growth(d);
-
-    -- (a) supplier deliveries arriving today
-    for r in select p.*, pp.fill from seed.po_plan pp join purchase_orders p on p.id = pp.po_id
-              where pp.arrive = d and p.status = 'ORDER_SENT' loop
-      select jsonb_agg(jsonb_build_object('po_line_id', id, 'qty',
-               case when r.fill >= 1 then qty_ordered else greatest(1, floor(qty_ordered * (r.fill + (random()::numeric - 0.5) * 0.1))) end))
-        into v_lines from po_lines where po_id = r.id;
-      perform app._receive_po(r.id, r.ship_to, v_lines, d, u_mgr);
-      if r.fill < 1 then update purchase_orders set status = 'CLOSED' where id = r.id; end if;   -- short-shipped; supplier won't ship the rest
-    end loop;
-    update purchase_orders set status = 'CLOSED' where status = 'RECEIVED' and order_date < d - 30;
-
-    -- (b) pay suppliers (2/10 terms: on the discount date; others: day before due) — a few deliberately left unpaid
-    for r in select a.*, s.payment_terms from ap_invoices a join suppliers s on s.id = a.supplier_id
-              where a.status = 'OPEN'
-                and (case when s.payment_terms = '2/10 Net 30' then a.discount_date else a.due_date - 1 end) = d
-                and not (a.supplier_id = 3 and a.due_date >= v_today - 25)
-                and not (a.supplier_id = 5 and a.due_date >= v_today - 12) loop
-      perform app._pay_ap(r.id, null, d, true, u_mgr);
-    end loop;
-
-    -- (c) wholesale customers pay (Red Cliffs pays late)
-    for r in select a.*, c.name from ar_invoices a join customers c on c.id = a.customer_id
-              where a.status = 'OPEN'
-                and a.due_date + case when c.name = 'Red Cliffs Gift Co.' then 12 else -3 end = d
-                and not (c.name = 'Red Cliffs Gift Co.' and a.due_date >= v_today - 30) loop
-      perform app._ar_payment(r.id, r.amount - r.amount_paid, d, u_mgr);
-    end loop;
-
-    -- (d) monthly operating expenses (posted on the 1st)
-    if extract(day from d) = 1 then
-      v_j := app.new_journal();
-      v_amt := round(7400 * v_g * (case when v_m in (11,12) then 1.25 else 1 end), 2);
-      perform app.gl(v_j, d, '6000', v_amt, 'EXPENSE', 'PAYROLL-' || to_char(d,'YYYYMM'), 'Payroll', u_mgr);
-      perform app.gl(v_j, d, '6100', 3450, 'EXPENSE', 'RENT-' || to_char(d,'YYYYMM'), 'Rent: Orem, Springville, Provo', u_mgr);
-      perform app.gl(v_j, d, '6200', round(520 + case when v_m in (12,1,2) then 260 else 0 end + random()::numeric * 80, 2), 'EXPENSE', 'UTIL-' || to_char(d,'YYYYMM'), 'Utilities', u_mgr);
-      perform app.gl(v_j, d, '6300', case when v_m in (10,11,12) then 950 else 420 end, 'EXPENSE', 'MKT-' || to_char(d,'YYYYMM'), 'Marketing & markets', u_mgr);
-      select round(coalesce(sum(amount), 0) * 0.026, 2) into v_amt from payments
-       where method = 'CARD' and paid_at >= app.day_start((d - interval '1 month')::date) and paid_at < app.day_start(d);
-      perform app.gl(v_j, d, '6400', v_amt, 'EXPENSE', 'CARD-' || to_char(d,'YYYYMM'), 'Card processing fees', u_mgr);
-      select -sum(debit - credit) into v_amt from gl_entries where journal_id = v_j;
-      perform app.gl(v_j, d, '1000', v_amt, 'EXPENSE', 'EXP-' || to_char(d,'YYYYMM'), 'Cash paid', u_mgr);
-    end if;
-
-    -- (e) move bulk raw materials Warehouse -> Workshop when the Workshop runs low
-    for r in select i.id, i.uom, seed.exp(i.id, d) e, app.on_hand(i.id, 'WKS') wks, app.on_hand(i.id, 'WHS') whs
-               from items i where i.item_type = 'raw' loop
-      if r.e > 0 and r.wks < r.e * 12 and r.whs > 0 then
-        v_q := least(r.whs, ceil(r.e * 25));
-        if v_q > 0 then perform app._transfer(r.id, 'WHS', 'WKS', v_q, 'Replenish workshop', seed.ts(d, 7), u_prod); end if;
-      end if;
-    end loop;
-
-    -- (f) production: make what is running low (candles, soaps, tins first; then gift-set assembly)
-    if extract(dow from d) between 1 and 5 then
-      for it in select i.*, seed.exp(i.id, d + 7) e,
-                   (select coalesce(sum(qty),0) from inventory_balances b where b.item_id = i.id and b.location_code <> 'QAH') pos,
-                   (select coalesce(sum(l.qty_ordered - l.qty_fulfilled),0) from so_lines l join sales_orders o on o.id = l.so_id
-                     where l.item_id = i.id and o.status in ('ORDER_PLACED','PARTIALLY_FULFILLED')) open_so
-                  from items i where i.item_type in ('finished','kit') order by (i.item_type = 'kit'), i.sku loop
-        if (d >= v_today - 9 and it.sku = 'CND-COCOA') or (d >= v_today - 30 and it.sku in ('SOAP-LIZ','CND-TIEDYE')) or d = v_today then continue; end if;
-        if it.pos >= it.e * 8 + it.open_so then continue; end if;
-        v_need := greatest(it.batch_size, ceil((it.e * 45 + it.open_so - it.pos) / it.batch_size) * it.batch_size);
-        v_need := least(v_need, it.batch_size * 3);
-        -- pull components to the workshop if they sit in the warehouse
-        for r in select b.component_id, b.qty_per from bom_lines b where b.parent_id = it.id loop
-          v_oh := app.on_hand(r.component_id, 'WKS');
-          if v_oh < v_need * r.qty_per and app.on_hand(r.component_id, 'WHS') > 0 then
-            perform app._transfer(r.component_id, 'WHS', 'WKS', least(app.on_hand(r.component_id, 'WHS'), ceil(v_need * r.qty_per - v_oh)),
-                                  'Stage for production', seed.ts(d, 6.5), u_prod);
-          end if;
-        end loop;
-        select floor(min(app.on_hand(b.component_id, 'WKS') / b.qty_per)) into v_feas from bom_lines b where b.parent_id = it.id;
-        v_need := least(v_need, floor(v_feas / 12) * 12);
-        if v_need < 12 then continue; end if;
-        v_rate := case it.category when 'candle_8oz' then 18 when 'mini_tin' then 24 when 'soap' then 30 else 12 end;
-        v_hrs := v_need / v_rate;
-        v_start_ts := seed.ts(d, 7 + random()::numeric * 1.5);
-        v_pf := v_start_ts + make_interval(secs => (v_hrs * 3600)::float8);
-        v_mo := app._create_mo(it.id, v_need, 'WKS', v_start_ts, v_pf, u_prod);
-        update production_orders set created_at = v_start_ts - interval '1 day' where id = v_mo;
-        perform app._issue_mo(v_mo, v_start_ts + make_interval(mins => (random()::numeric * 25)::int), u_prod);
-        -- quality: scrap rates by product line (Beehive's beeswax blend is the troublemaker)
-        v_rate := case when it.sku = 'CND-BEEHIVE' then 0.085 when it.category = 'candle_8oz' then 0.04
-                       when it.category = 'mini_tin' then 0.03 when it.category = 'soap' then 0.025 else 0.006 end;
-        v_scrap := least(v_need - 1, greatest(0, round(v_need * v_rate * (0.3 + random()::numeric * 1.4))));
-        v_reasons := case when it.sku = 'CND-BEEHIVE' then array['FROSTING','FROSTING','SINKHOLE','WET_SPOTS','WICK_OFF_CENTER']
-                          when it.category in ('candle_8oz','mini_tin') then array['FROSTING','WET_SPOTS','SINKHOLE','WICK_OFF_CENTER','WICK_OFF_CENTER','LABEL_MISPRINT']
-                          when it.category = 'soap' then array['AIR_BUBBLES','AIR_BUBBLES','SEPARATION','LABEL_MISPRINT']
-                          else array['LABEL_MISPRINT'] end;
-        v_reason := v_reasons[1 + floor(random()::numeric * array_length(v_reasons, 1))::int];
-        v_fin_ts := v_start_ts + make_interval(secs => (v_hrs * 3600 * (0.84 + random()::numeric * 0.24))::float8);
-        perform app._complete_mo(v_mo, v_need - v_scrap, v_scrap, case when v_scrap > 0 then v_reason end,
-                                 v_start_ts + make_interval(mins => (random()::numeric * 12)::int), v_fin_ts, u_prod);
-        -- send some overflow to the warehouse
-        if it.item_type = 'finished' and random()::numeric < 0.35 then
-          perform app._transfer(it.id, 'WKS', 'WHS', floor((v_need - v_scrap) * 0.25), 'Overflow to warehouse', v_fin_ts + interval '30 min', u_prod);
-        end if;
-      end loop;
-    end if;
-
-    -- (g) keep the storefront stocked (transfer from Workshop, then Warehouse)
-    for it in select i.id, seed.exp(i.id, d) / 1.25 e, app.on_hand(i.id, 'STR') str from items i
-               where i.item_type in ('finished','kit','resale') loop
-      if it.e > 0 and it.str < it.e * 5 then
-        v_need := ceil(it.e * 12 - it.str);
-        v_q := least(v_need, app.on_hand(it.id, 'WKS'));
-        if v_q > 0 then perform app._transfer(it.id, 'WKS', 'STR', v_q, 'Storefront replenishment', seed.ts(d, 9), u_cash); end if;
-        v_need := v_need - greatest(v_q, 0);
-        v_q := least(v_need, app.on_hand(it.id, 'WHS'));
-        if v_q > 0 then perform app._transfer(it.id, 'WHS', 'STR', v_q, 'Storefront replenishment', seed.ts(d, 9), u_cash); end if;
-      end if;
-    end loop;
-
-    -- (h) purchasing: reorder raw materials / resale items by supplier (one PO per supplier per day)
-    if extract(dow from d) between 1 and 5 then
-      for v_sup in 1..6 loop
-        v_lines := '[]';
-        for it in select i.*, s.quoted_lead_days lt from items i join suppliers s on s.id = i.preferred_supplier_id
-                   where i.preferred_supplier_id = v_sup and i.item_type in ('raw','resale') loop
-          if (d >= v_today - 26 and it.sku = any(v_no_reorder)) or (d >= v_today - 14 and it.sku = 'WCK-08') then continue; end if;
-          v_exp := seed.exp(it.id, d + it.lt);
-          if v_exp <= 0 then continue; end if;
-          select coalesce(sum(qty), 0) into v_pos from inventory_balances where item_id = it.id and location_code <> 'QAH';
-          v_pos := v_pos + coalesce((select sum(pl.qty_ordered - pl.qty_received) from po_lines pl join purchase_orders p on p.id = pl.po_id
-                                      where pl.item_id = it.id and p.status in ('ORDER_SENT','PARTIALLY_RECEIVED')), 0);
-          v_need := coalesce((select max(b.qty_per * p.batch_size) from bom_lines b join items p on p.id = b.parent_id where b.component_id = it.id), 0);
-          if v_pos < v_exp * (it.lt + 14) + v_need then
-            v_q := v_exp * (it.lt + 40) + v_need - v_pos;
-            v_q := case it.uom when 'lb' then ceil(v_q / 25) * 25 when 'oz' then ceil(v_q / 16) * 16 else ceil(v_q / 24) * 24 end;
-            v_lines := v_lines || jsonb_build_object('item_id', it.id, 'qty', v_q);
-          end if;
-        end loop;
-        if jsonb_array_length(v_lines) > 0 then
-          v_po := app._create_po(v_sup, case when v_sup in (1,3) and random()::numeric < 0.5 then 'WHS' else 'WKS' end, v_lines, d, null, u_mgr);
-          -- supplier personality: 1 reliable, 2 often late, 3 short-ships (and late), 4-6 mixed
-          v_late := case v_sup
-             when 1 then case when random()::numeric < 0.08 then -1 else 0 end
-             when 2 then case when random()::numeric < 0.38 then 1 + floor(random()::numeric * 3)::int else 0 end
-             when 3 then case when random()::numeric < 0.62 then 3 + floor(random()::numeric * 5)::int else 0 end
-             when 4 then case when random()::numeric < 0.25 then 1 + floor(random()::numeric * 3)::int else 0 end
-             when 5 then case when random()::numeric < 0.30 then 1 + floor(random()::numeric * 4)::int else 0 end
-             else        case when random()::numeric < 0.12 then 1 + floor(random()::numeric * 2)::int else 0 end end;
-          v_fill := case v_sup
-             when 3 then case when random()::numeric < 0.78 then 0.55 + random()::numeric * 0.2 else 1 end
-             when 4 then case when random()::numeric < 0.10 then 0.9 else 1 end
-             when 6 then case when random()::numeric < 0.05 then 0.9 else 1 end
-             else 1 end;
-          insert into seed.po_plan values (v_po, (select expected_date from purchase_orders where id = v_po) + v_late, v_fill);
-        end if;
-      end loop;
-    end if;
-
-    -- (i) wholesale boutiques place orders every ~2-3 weeks (heavier on holiday items in Q4)
-    for r in select * from seed.ws_next where next_date = d and d < v_today - 9 loop
-      select array_agg(dm.item_id), array_agg(dm.base * seed.season(dm.profile, extract(month from d + 7)::int))
-        into ids, lams from seed.dem dm join items i on i.id = dm.item_id where i.item_type in ('finished','kit');
-      v_tot := 0; cum := '{}';
-      for i in 1..array_length(ids, 1) loop v_tot := v_tot + lams[i]; cum := cum || v_tot; end loop;
-      v_lines := '[]'; v_seen := '{}';
-      for k in 1..(4 + floor(random()::numeric * 4)::int) loop
-        v_item := seed.pick(ids, cum);
-        if v_item = any(v_seen) then continue; end if;
-        v_seen := v_seen || v_item;
-        v_lines := v_lines || jsonb_build_object('item_id', v_item, 'qty', 6 * (1 + floor(random()::numeric * case when v_m in (10,11,12) then 4 else 2 end)));
-      end loop;
-      v_so := app._create_so(r.customer_id, 'WHOLESALE', 'WHS', d + 7, v_lines, null, seed.ts(d, 10), u_mgr);
-      insert into seed.so_due values (v_so, d + 7, 'WS');
-      update seed.ws_next set next_date = d + 14 + floor(random()::numeric * 9)::int where customer_id = r.customer_id;
-    end loop;
-
-    -- (j) online pickup orders from retail customers
-    if random()::numeric < 0.45 and d < v_today - 2 then
-      select array_agg(dm.item_id), array_agg(dm.base * seed.season(dm.profile, v_m)) into ids, lams from seed.dem dm;
-      v_tot := 0; cum := '{}';
-      for i in 1..array_length(ids, 1) loop v_tot := v_tot + lams[i]; cum := cum || v_tot; end loop;
-      v_lines := '[]'; v_seen := '{}';
-      for k in 1..(1 + floor(random()::numeric * 3)::int) loop
-        v_item := seed.pick(ids, cum);
-        if v_item = any(v_seen) then continue; end if;
-        v_seen := v_seen || v_item;
-        v_lines := v_lines || jsonb_build_object('item_id', v_item, 'qty', 1 + floor(random()::numeric * 2));
-      end loop;
-      v_so := app._create_so(v_retail[1 + floor(random()::numeric * array_length(v_retail, 1))::int], 'ONLINE_PICKUP', 'STR',
-                             d + 1 + floor(random()::numeric * 2)::int, v_lines, 'Website pickup order', seed.ts(d, 8 + random()::numeric * 12), u_cash);
-      insert into seed.so_due select v_so, requested_date, 'PICKUP' from sales_orders where id = v_so;
-    end if;
-
-    -- (k) fulfil sales orders due today (wholesale picks from the warehouse; pickups at the storefront)
-    for r in select sd.*, o.location_code loc, o.status from seed.so_due sd join sales_orders o on o.id = sd.so_id
-              where sd.due <= d and o.status in ('ORDER_PLACED','PARTIALLY_FULFILLED') and d < v_today loop
-      for r2 in select l.item_id, l.qty_ordered - l.qty_fulfilled q from so_lines l where l.so_id = r.so_id and l.qty_ordered > l.qty_fulfilled loop
-        v_oh := app.on_hand(r2.item_id, r.loc);
-        if v_oh < r2.q then
-          v_q := least(r2.q - v_oh, app.on_hand(r2.item_id, 'WKS'));
-          if v_q > 0 then perform app._transfer(r2.item_id, 'WKS', r.loc, v_q, 'Pick for order', seed.ts(d, 8.5), u_cash); end if;
-          v_oh := app.on_hand(r2.item_id, r.loc);
-          if v_oh < r2.q and r.loc <> 'WHS' then
-            v_q := least(r2.q - v_oh, app.on_hand(r2.item_id, 'WHS'));
-            if v_q > 0 then perform app._transfer(r2.item_id, 'WHS', r.loc, v_q, 'Pick for order', seed.ts(d, 8.5), u_cash); end if;
-          end if;
-        end if;
-      end loop;
-      begin
-        perform app._fulfill_so(r.so_id, null, case when random()::numeric < 0.2 then 'CASH' else 'CARD' end, seed.ts(d, 11 + random()::numeric * 6), u_cash);
-      exception when others then null;   -- nothing available yet: stays on backorder, retry tomorrow
-      end;
-      update seed.so_due set tries = tries + 1 where so_id = r.so_id;
-      if (select status from sales_orders where id = r.so_id) = 'FULFILLED'
-         or (r.tries >= 6 and (select status from sales_orders where id = r.so_id) = 'PARTIALLY_FULFILLED') then
-        update so_lines set backordered = false where so_id = r.so_id;
-        update sales_orders set status = 'CLOSED', updated_at = seed.ts(d, 18) where id = r.so_id;
-      end if;
-    end loop;
-
-    -- (l) storefront POS sales (closed Sundays)
-    if v_dowf > 0 then
-      select array_agg(dm.item_id order by dm.item_id),
-             array_agg(dm.base * seed.season(dm.profile, v_m) * v_g * v_dowf order by dm.item_id)
-        into ids, lams from seed.dem dm;
-      v_tot := 0; cum := '{}';
-      for i in 1..array_length(ids, 1) loop v_tot := v_tot + lams[i]; cum := cum || v_tot; end loop;
-      n := seed.poisson(v_tot / 1.95);
-      for k in 1..n loop
-        v_lines := '[]'; v_seen := '{}';
-        v_nl := case when random()::numeric < 0.55 then 1 when random()::numeric < 0.62 then 2 when random()::numeric < 0.7 then 3 else 4 end;
-        for i in 1..v_nl loop
-          v_item := seed.pick(ids, cum);
-          if v_item = any(v_seen) then continue; end if;
-          select category into v_cat from items where id = v_item;
-          v_qty := case when v_cat = 'soap' then (case when random()::numeric < 0.6 then 1 when random()::numeric < 0.75 then 2 else 3 end)
-                        else (case when random()::numeric < 0.88 then 1 when random()::numeric < 0.83 then 2 else 3 end) end;
-          v_qty := least(v_qty, app.on_hand(v_item, 'STR'));
-          if v_qty <= 0 then continue; end if;      -- out of stock at the store = lost sale
-          v_seen := v_seen || v_item;
-          v_lines := v_lines || case when random()::numeric < 0.03
-                       then jsonb_build_object('item_id', v_item, 'qty', v_qty, 'disc_type', 'PCT', 'disc_value', 20)
-                       else jsonb_build_object('item_id', v_item, 'qty', v_qty) end;
-        end loop;
-        if jsonb_array_length(v_lines) = 0 then continue; end if;
-        v_start_ts := seed.ts(d, 10 + 9 * (k - 0.5) / n + (random()::numeric - 0.5) * 0.3);
-        if v_start_ts > v_now then exit; end if;
-        v_amt := random()::numeric;
-        v_sale := app._post_sale('STR', v_lines,
-                    case when v_amt < 0.10 then 10 when v_amt < 0.13 then 5 else 0 end,
-                    case when v_amt < 0.10 then 'PCT' else 'AMT' end,
-                    case when random()::numeric < 0.18 then 'CASH' else 'CARD' end, 'POS',
-                    case when random()::numeric < 0.2 then v_retail[1 + floor(random()::numeric * array_length(v_retail, 1))::int] end,
-                    v_start_ts, u_cash);
-        if random()::numeric < 0.032 then insert into seed.ret_plan values (v_sale, d + 1 + floor(random()::numeric * 18)::int); end if;
-      end loop;
-    end if;
-
-    -- (m) returns & exchanges coming back today
-    for r in select rp.sale_id from seed.ret_plan rp where rp.due = d and d < v_today loop
-      select sl.id, sl.item_id, i.category, i.sku into r2 from sale_lines sl join items i on i.id = sl.item_id
-       where sl.sale_id = r.sale_id and sl.qty > sl.qty_returned order by random()::numeric limit 1;
-      if r2.id is null then continue; end if;
-      v_reasons := case when r2.sku = 'CND-BEEHIVE' then array['WICK_DROWNED','WICK_DROWNED','TUNNELING','CHANGED_MIND','WRONG_SCENT']
-                        when r2.sku = 'CND-TIEDYE' then array['WEAK_SCENT_THROW','WEAK_SCENT_THROW','CHANGED_MIND','WRONG_SCENT']
-                        when r2.category in ('candle_8oz','mini_tin') then array['CHANGED_MIND','CHANGED_MIND','WRONG_SCENT','WRONG_SCENT','TUNNELING','CRACKED_JAR','WEAK_SCENT_THROW','WICK_DROWNED']
-                        when r2.category = 'soap' then array['CHANGED_MIND','WRONG_SCENT','WRONG_SCENT','SOAP_SWEATING','SOAP_SWEATING']
-                        else array['CHANGED_MIND','DAMAGED_IN_TRANSIT'] end;
-      v_reason := v_reasons[1 + floor(random()::numeric * array_length(v_reasons, 1))::int];
-      v_disp := case when v_reason in ('CHANGED_MIND','WRONG_SCENT') then 'RESTOCK'
-                     when v_reason in ('CRACKED_JAR','DAMAGED_IN_TRANSIT') then 'SCRAP'
-                     when random()::numeric < 0.6 then 'QA_HOLD' else 'SCRAP' end;
-      v_ret_lines := jsonb_build_array(jsonb_build_object('sale_line_id', r2.id, 'qty', 1, 'reason_code', v_reason, 'disposition', v_disp));
-      if v_reason in ('CHANGED_MIND','WRONG_SCENT') and random()::numeric < 0.35 then
-        select i.id into v_item from items i where i.category = r2.category and i.id <> r2.item_id and app.on_hand(i.id, 'STR') > 0
-         order by random()::numeric limit 1;
-        if v_item is not null then
-          perform app._process_exchange(r.sale_id, v_ret_lines, jsonb_build_array(jsonb_build_object('item_id', v_item, 'qty', 1)),
-                                        'STR', 'CARD', seed.ts(d, 12 + random()::numeric * 5), u_cash);
-          continue;
-        end if;
-      end if;
-      perform app._process_return(r.sale_id, v_ret_lines, case when random()::numeric < 0.2 then 'CASH' else 'CARD' end, 'STR',
-                                  seed.ts(d, 12 + random()::numeric * 5), u_cash, false, null);
-    end loop;
-
-    -- (n) Monday QA inspections of returned goods (recent returns stay in QA Hold for the demo)
-    if extract(dow from d) = 1 and d < v_today - 14 then
-      for r in select item_id, qty from inventory_balances where location_code = 'QAH' and qty > 0 loop
-        v_q := floor(r.qty * 0.5);
-        if v_q > 0 then perform app._transfer(r.item_id, 'QAH', 'STR', v_q, 'Passed QA inspection', seed.ts(d, 9.5), u_mgr); end if;
-        if r.qty - v_q > 0 then perform app._adjust(r.item_id, 'QAH', -(r.qty - v_q), 'QA_SCRAP', 'Failed QA inspection', seed.ts(d, 9.6), u_mgr); end if;
-      end loop;
-    end if;
-
-    -- (o) mid-month cycle counts, testers, breakage
-    if extract(day from d) = 15 and d < v_today then
-      for r in select i.id from items i where i.item_type = 'raw' and app.on_hand(i.id, 'WKS') > 20 order by random()::numeric limit 3 loop
-        v_oh := app.on_hand(r.id, 'WKS');
-        v_q := round(v_oh * (1 + seed.normal()::numeric * 0.015)) - v_oh;
-        if v_q <> 0 then perform app._adjust(r.id, 'WKS', v_q, 'CYCLE_COUNT', 'Monthly cycle count', seed.ts(d, 17), u_prod, 'CYCLE_COUNT'); end if;
-      end loop;
-      for r in select i.id from items i where i.category = 'candle_8oz' and app.on_hand(i.id, 'STR') > 4 order by random()::numeric limit 2 loop
-        perform app._adjust(r.id, 'STR', -1, 'SAMPLE_USE', 'New tester jar for the shelf', seed.ts(d, 9.2), u_cash);
-      end loop;
-      if app.on_hand((select id from items where sku = 'JAR-08'), 'WKS') > 10 then
-        perform app._adjust((select id from items where sku = 'JAR-08'), 'WKS', -(1 + floor(random()::numeric * 4))::numeric, 'DAMAGED', 'Dropped case', seed.ts(d, 15), u_prod);
-      end if;
-      if random()::numeric < 0.3 and app.on_hand((select id from items where sku = 'LBL-CND'), 'WKS') > 0 then
-        perform app._adjust((select id from items where sku = 'LBL-CND'), 'WKS', (12 + floor(random()::numeric * 30))::numeric, 'FOUND', 'Found a sleeve behind the shelf', seed.ts(d, 16), u_prod);
-      end if;
-    end if;
-    if d = v_today - 160 then
-      perform app._adjust((select id from items where sku = 'FO-RAIN'), 'WKS', -16, 'EXPIRED_FRAGRANCE', 'Bottle oxidized past shelf life', seed.ts(d, 14), u_prod);
-    end if;
+    perform seed.simulate_day(d, v_today, false);
   end loop;
+  insert into seed.sim_log(d, mode, note) values (v_today, 'seed', 'History built by 04_seed.sql');
 end $$;
 
 -- ---------- 8. "today" state for the demo ----------
@@ -879,6 +940,51 @@ begin
   end loop;
   v_mo := app._create_mo((select id from items where sku = 'CND-MALLOW'), 144, 'WKS', app.day_start(v_today + 1) + interval '7 hours',
                          app.day_start(v_today + 1) + interval '15 hours', u_prod, 'Planned — issue tomorrow morning');
+end $$;
+
+-- ---------- 9. keep the business running: one simulated day every night ----------
+-- seed.run_daily() simulates every finished day since the last one in seed.sim_log (today is never
+-- simulated: that's the team's live day). It is safe to call any time; it does nothing until midnight
+-- (Utah time) has passed. Settings -> "Simulate business days automatically" pauses it (paused days are
+-- logged and skipped, not caught up later).
+create or replace function seed.run_daily(p_max_days int default 14) returns text language plpgsql as $$
+declare v_last date; d date; v_on boolean; v_done int := 0; v_today date := app.today();
+begin
+  if not pg_try_advisory_xact_lock(424242) then return 'Another simulation run is in progress.'; end if;
+  select coalesce(max(l.d), v_today - 1) into v_last from seed.sim_log l;
+  select auto_simulate into v_on from settings where id = 1;
+  d := greatest(v_last + 1, v_today - p_max_days);
+  while d < v_today loop
+    if not coalesce(v_on, false) then
+      insert into seed.sim_log(d, mode, note) values (d, 'paused', 'Automatic simulation is turned off in Settings');
+    else
+      begin
+        perform seed.simulate_day(d, v_today, true);
+        insert into seed.sim_log(d, mode, note)
+        values (d, 'live', format('%s receipts, %s POs received, %s production runs',
+          (select count(*) from sales where app.biz_date(sale_at) = d),
+          (select count(*) from po_receipts where received_date = d),
+          (select count(*) from production_orders where status = 'COMPLETED' and app.biz_date(actual_finish) = d)));
+        v_done := v_done + 1;
+      exception when others then      -- that day's changes are rolled back; log it and move on
+        insert into seed.sim_log(d, mode, note) values (d, 'error', left(sqlerrm, 500));
+      end;
+    end if;
+    d := d + 1;
+  end loop;
+  return format('%s day(s) simulated; up to date through %s', v_done, v_today - 1);
+end $$;
+
+-- schedule it with pg_cron (free on Supabase). Runs at :20 past every hour; only the first run after
+-- midnight Utah time does any work. If pg_cron can't be enabled here, the seed still finishes.
+do $$
+begin
+  create extension if not exists pg_cron with schema pg_catalog;
+  perform cron.unschedule(jobid) from cron.job where jobname = 'emblet-nightly-day';
+  perform cron.schedule('emblet-nightly-day', '20 * * * *', 'select seed.run_daily()');
+  raise notice 'Nightly simulation scheduled (pg_cron job emblet-nightly-day).';
+exception when others then
+  raise notice 'pg_cron is not available (%). Enable it under Database -> Extensions, then re-run this file.', sqlerrm;
 end $$;
 
 -- The helper schema "seed" is kept on purpose (it is dropped and rebuilt at the top of this file).

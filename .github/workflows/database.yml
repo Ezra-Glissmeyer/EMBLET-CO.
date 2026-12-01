@@ -1,0 +1,104 @@
+# Keeps the live Supabase database in step with the SQL in this repo.
+#
+#  • Every push to main that changes sql/02_functions.sql or sql/03_rls.sql re-runs those two files.
+#    They only replace functions, views, security policies and grants, so no data is lost.
+#  • "Reset demo data" (Actions tab → Database → Run workflow → reset) rebuilds everything:
+#    01 → 02 → 03 → 04. This WIPES all data, including the team's test sales, and recreates the demo
+#    story with dates relative to today. Use it the night before a demo or after changing 01/04.
+#
+# One-time setup: Supabase → Connect → "Session pooler" connection string (with your database
+# password filled in) → GitHub repo → Settings → Secrets and variables → Actions → New repository
+# secret named SUPABASE_DB_URL. Never commit that string; it contains the database password.
+name: Database
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sql/**'
+      - '.github/workflows/database.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'functions = re-run 02 + 03 (keeps data) · reset = rebuild 01 → 04 (wipes data)'
+        type: choice
+        options: [functions, reset]
+        default: functions
+      confirm:
+        description: 'For reset only: type RESET to confirm wiping the database'
+        required: false
+        default: ''
+
+concurrency:
+  group: supabase-database
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DB: ${{ secrets.SUPABASE_DB_URL }}
+      PGSSLMODE: require
+      PGCONNECT_TIMEOUT: '20'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check the database secret
+        run: |
+          if [ -z "$DB" ]; then
+            echo "::error::Add the SUPABASE_DB_URL secret (Supabase → Connect → Session pooler) under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          sudo apt-get install -y -qq postgresql-client >/dev/null 2>&1 || true
+          psql "$DB" -tAc "select 'Connected to ' || current_database() || ' as ' || current_user"
+
+      - name: Decide what to run
+        id: plan
+        env:
+          MODE: ${{ github.event.inputs.mode || 'functions' }}
+          CONFIRM: ${{ github.event.inputs.confirm }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$MODE" = "reset" ] && [ "$CONFIRM" != "RESET" ]; then
+            echo "::error::Reset wipes all data. Re-run and type RESET in the confirm box."
+            exit 1
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = "push" ]; then
+            CHANGED=$(git diff --name-only HEAD~1 HEAD -- sql/ || true)
+            echo "Changed SQL files: ${CHANGED:-none}"
+            if echo "$CHANGED" | grep -qE 'sql/0(1_schema|4_seed)\.sql'; then
+              echo "::warning::01_schema.sql or 04_seed.sql changed. They are NOT run automatically because they wipe data. Run this workflow manually with mode = reset when you're ready."
+            fi
+          fi
+
+      - name: Apply functions and security (keeps data)
+        if: steps.plan.outputs.mode == 'functions'
+        run: |
+          for f in sql/02_functions.sql sql/03_rls.sql; do
+            echo "::group::$f"
+            psql "$DB" -v ON_ERROR_STOP=1 --single-transaction -q -f "$f"
+            echo "::endgroup::"
+          done
+          psql "$DB" -tAc "notify pgrst, 'reload schema'"
+          echo "### ✅ Functions and security policies updated (data kept)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reset demo data (01 → 04, wipes data)
+        if: steps.plan.outputs.mode == 'reset'
+        run: |
+          for f in sql/01_schema.sql sql/02_functions.sql sql/03_rls.sql sql/04_seed.sql; do
+            echo "::group::$f"
+            psql "$DB" -v ON_ERROR_STOP=1 --single-transaction -q -f "$f"
+            echo "::endgroup::"
+          done
+          psql "$DB" -tAc "notify pgrst, 'reload schema'"
+          {
+            echo "### ✅ Database rebuilt and demo data re-seeded"
+            echo '```'
+            psql "$DB" -tAc "select 'GL out of balance: ' || (sum(debit) - sum(credit)) from gl_entries"
+            psql "$DB" -tAc "select 'Nightly job scheduled: ' || exists (select 1 from cron.job where jobname = 'emblet-nightly-day')" 2>/dev/null || echo "Nightly job: pg_cron not enabled"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
